@@ -113,7 +113,10 @@ export function createViewer(container, { askPassword }) {
     restoreView = null;
   });
 
-  async function open(bytes, { keepView = false } = {}) {
+  const currentView = () => ({ scale: viewer.currentScaleValue, page: viewer.currentPageNumber });
+
+  /** `keepView` keeps the current page and zoom; `view` ({ scale, page }) restores a saved one. */
+  async function open(bytes, { keepView = false, view = null } = {}) {
     let cancelled = false;
     const task = loadPdf(bytes);
     task.onPassword = async (update, reason) => {
@@ -126,8 +129,7 @@ export function createViewer(container, { askPassword }) {
     } catch (err) {
       throw cancelled ? new CancelledError() : err;
     }
-    restoreView = keepView && doc
-      ? { scale: viewer.currentScaleValue, page: viewer.currentPageNumber } : null;
+    restoreView = view ?? (keepView && doc ? currentView() : null);
     const prev = doc;
     doc = next;
     uiManager = null;
@@ -195,6 +197,8 @@ export function createViewer(container, { askPassword }) {
     /** Whether the zoom follows the width of the view (so it should re-fit when the view narrows). */
     get fitsWidth() { return viewer.currentScaleValue === "page-width"; },
     goToPage: (n) => { viewer.currentPageNumber = n; },
+    /** The open document's page and zoom, to hand back to `open` later; null if none is open. */
+    get view() { return doc ? currentView() : null; },
     get pageCount() { return viewer.pagesCount; },
     /** pdf.js's view of page `n` (1-based): its `div` and current `viewport`. */
     pageView: (n) => viewer.getPageView(n - 1),

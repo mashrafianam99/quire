@@ -117,17 +117,22 @@ async function activateNow(tab, { keepView = false } = {}) {
   redactor.stop(); // marks and open edits belong to the document being replaced
   textEditor.stop();
   if (active !== tab) formDesigner.stop(); // the designer stays on while its own changes reopen the file
-  if (active && active !== tab) await stashActive();
+  if (active && active !== tab) {
+    active.view = viewer.view; // so switching back returns to the same page, not page 1
+    await stashActive();
+  }
   active = tab;
   renderTabs();
   thumbs?.destroy();
   thumbs = null;
   try {
-    const doc = await viewer.open(tab.bytes, { keepView });
+    const doc = await viewer.open(tab.bytes, { keepView, view: keepView ? null : tab.view });
     thumbs = renderThumbs(thumbList, doc, pageHandlers);
     pageTotal.textContent = `/ ${doc.numPages}`;
     pageInput.max = doc.numPages;
-    pageInput.value = 1;
+    // a restored page may already have been reached before the box and the new thumbs existed
+    pageInput.value = viewer.view.page;
+    thumbs.setActive(viewer.view.page);
     if (searchInput.value) viewer.find(searchInput.value);
     activeDoc = doc;
     return doc;
