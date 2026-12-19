@@ -21,8 +21,8 @@ npm run desktop:build  # build the installer: release/Quire Setup <version>.exe
 ```
 
 The desktop app needs no server and works offline. It opens PDFs you double-click (the installer
-offers Quire as a PDF app), and Save writes straight back to the file you opened. The page has no
-access to your disk: it can only write to files you opened or chose in a Save dialog
+offers Quire as a PDF app), and Save asks where to save, starting at the file you opened. The page has no
+access to your disk: it can only write to a file you choose in a Save dialog
 (`electron/main.mjs`, `electron/preload.cjs`).
 
 ### Android app

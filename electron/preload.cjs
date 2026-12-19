@@ -8,8 +8,6 @@ contextBridge.exposeInMainWorld("quireDesktop", {
   initialFiles: () => ipcRenderer.invoke("desktop:initial-files"),
   /** Files double-clicked while Quire is already open. */
   onOpenFiles: (callback) => ipcRenderer.on("desktop:open-files", (_e, files) => callback(files)),
-  /** Write over a file that was opened or saved before → {path, name}. */
-  save: (path, bytes) => ipcRenderer.invoke("desktop:save", path, bytes),
-  /** Native Save dialog → {path, name}, or null if cancelled. */
+  /** Native Save dialog, starting at `name` (a file name or full path) → {path, name}, or null if cancelled. */
   saveAs: (name, bytes, extension) => ipcRenderer.invoke("desktop:save-as", name, bytes, extension),
 });

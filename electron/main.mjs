@@ -1,7 +1,7 @@
 // Quire's desktop shell (Electron). The app itself is the same web build (dist/), served from
 // inside the program as app://quire/, so it needs no server and works offline.
 // The page gets no Node access: it reaches the disk only through preload.cjs, and may write only
-// to files the user opened or picked in a Save dialog.
+// to a file the user picks in a Save dialog.
 import { app, BrowserWindow, dialog, ipcMain, Menu, net, protocol, shell } from "electron";
 import { readFile, writeFile } from "node:fs/promises";
 import { existsSync, statSync } from "node:fs";
@@ -25,7 +25,6 @@ protocol.registerSchemesAsPrivileged([
   { scheme: "app", privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true } },
 ]);
 
-const granted = new Set(); // files the page may write: ones the user opened or chose in a Save dialog
 let win = null;
 let pending = []; // files given on the command line before the page asked for them
 
@@ -38,7 +37,6 @@ async function read(paths) {
   for (const p of paths) {
     try {
       files.push({ name: path.basename(p), path: p, bytes: await readFile(p) });
-      granted.add(p);
     } catch (err) {
       dialog.showErrorBox("Quire", `Couldn't open ${p}:\n${err.message}`);
     }
@@ -87,19 +85,12 @@ ipcMain.handle("desktop:open", async () => {
   return canceled ? [] : read(filePaths);
 });
 
-ipcMain.handle("desktop:save", async (_e, file, bytes) => {
-  if (!granted.has(file)) throw new Error("Quire can only save over files you opened or chose.");
-  await writeFile(file, bytes);
-  return { path: file, name: path.basename(file) };
-});
-
 ipcMain.handle("desktop:save-as", async (_e, name, bytes, extension) => {
   const { canceled, filePath } = await dialog.showSaveDialog(win, {
     defaultPath: name, filters: FILTERS[extension] ?? [{ name: "All files", extensions: ["*"] }],
   });
   if (canceled || !filePath) return null;
   await writeFile(filePath, bytes);
-  granted.add(filePath);
   return { path: filePath, name: path.basename(filePath) };
 });
 

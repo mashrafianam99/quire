@@ -144,7 +144,7 @@ async function activateNow(tab, { keepView = false } = {}) {
 
 /**
  * Open `bytes` in a new tab; returns the pdf.js document, or undefined if it couldn't be opened.
- * `path` (desktop app only) is the file on disk that Save writes back to.
+ * `path` (desktop app only) is the file on disk, where the Save dialog starts.
  */
 async function addTabNow(name, bytes, { dirty = false, path = null } = {}) {
   const tab = { id: nextId++, name, bytes, dirty, path };
@@ -201,7 +201,7 @@ async function readFiles(fileList) {
   return read.filter((r) => r.status === "fulfilled").map((r) => r.value);
 }
 
-/** `paths` (desktop app): file name → where it is on disk, for the PDFs that Save may write back to. */
+/** `paths` (desktop app): file name → its place on disk (the Save dialog starts there). */
 async function openFiles(fileList, paths = new Map()) {
   for (const { name, bytes, converted } of await readFiles(fileList)) {
     serial(async () => {
@@ -288,8 +288,8 @@ const recentView = createRecentView({
 const saveActive = () => serial(async () => {
   if (!active) return;
   const bytes = await viewer.currentBytes(active.bytes);
-  // the desktop app writes straight back to the file it opened; otherwise ask where
-  const saved = desktop && active.path ? await desktop.save(active.path, bytes) : await saveBytes(bytes, active.name);
+  // always ask where, like other editors; the desktop dialog starts at the file it came from
+  const saved = await saveBytes(bytes, active.path ?? active.name);
   if (!saved) return;
   if (saved.path) { active.path = saved.path; active.name = saved.name; }
   active.bytes = bytes;
