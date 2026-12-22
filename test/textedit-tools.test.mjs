@@ -319,7 +319,7 @@ test("text that no longer fits after replacing continues on a new page in the ri
   }
   const bytes = await doc.save();
 
-  const { bytes: out } = await replaceAll(bytes, await findAll(bytes, "word"), "a lot more than fits on just the one line it had before this edit was made to it, ".repeat(6));
+  const { bytes: out } = await replaceAll(bytes, await findAll(bytes, "word"), "a lot more than fits on just the one line it had before this edit was made to it, ".repeat(16));
 
   assert.equal(pageCount(out), 4);
   assert.ok(lineWith(out, "bottom of page one", 1));

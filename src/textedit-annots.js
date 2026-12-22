@@ -1,7 +1,8 @@
 // Links, form fields and notes while text is edited. Removing letters with MuPDF also removes the links over
 // them, so a page's annotations are set aside first; afterwards they're put back, moved with what they sit on.
-import { PDFArray, PDFDict, PDFName, PDFNumber, PDFRef } from "pdf-lib";
+import { PDFArray, PDFDict, PDFName, PDFNumber, PDFRef, PDFString } from "pdf-lib";
 import * as mupdf from "mupdf";
+import { linkTo } from "./links.js";
 
 const { Matrix, Rect } = mupdf;
 const ASIDE = "QuireAnnots"; // where a page's annotations wait while its text is edited
@@ -37,18 +38,18 @@ function translate(dict, [x, y]) {
 }
 
 /** The boxes (page space) an annotation covers: one per line for a link or highlight that says so, else its Rect. */
-function boxesOf(dict, toPage) {
-  const quads = dict.lookupMaybe(name("QuadPoints"), PDFArray);
-  if (quads && quads.size() >= 8) {
-    const n = numbers(quads);
-    return Array.from({ length: Math.floor(n.length / 8) }, (_, i) => {
-      const q = n.slice(i * 8, i * 8 + 8);
-      const [xs, ys] = [q.filter((_, k) => k % 2 === 0), q.filter((_, k) => k % 2 === 1)];
-      return Rect.transform([Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)], toPage);
-    });
-  }
-  return [Rect.transform(normal(numbers(dict.lookup(name("Rect"), PDFArray))), toPage)];
+function boxesFrom(quads, rect, toPage) {
+  if (quads.length < 8) return [Rect.transform(normal(rect), toPage)];
+  return Array.from({ length: Math.floor(quads.length / 8) }, (_, i) => {
+    const q = quads.slice(i * 8, i * 8 + 8);
+    const [xs, ys] = [q.filter((_, k) => k % 2 === 0), q.filter((_, k) => k % 2 === 1)];
+    return Rect.transform([Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)], toPage);
+  });
 }
+const boxesOf = (dict, toPage) => {
+  const quads = dict.lookupMaybe(name("QuadPoints"), PDFArray);
+  return boxesFrom(quads ? numbers(quads) : [], numbers(dict.lookup(name("Rect"), PDFArray)), toPage);
+};
 
 /**
  * Where the old text's [start, end) is in the new text, or null when it's gone. What was typed inside it, or
@@ -101,14 +102,78 @@ function lettersUnder(boxes, para) {
 }
 
 /**
+ * The links over a paragraph's words (before the page's annotations are set aside; `page` is MuPDF's):
+ * [{annot: its place in the page's list, range: the letters it's on, url: null for a place in the document}].
+ */
+export function linksOver(page, para) {
+  const annots = page.getObject().get("Annots");
+  if (!isStraight(para) || !annots.isArray()) return [];
+  const toPage = Matrix.invert(para.toUser);
+  const out = [];
+  annots.forEach((annot, i) => {
+    const values = (key) => {
+      const list = annot.get(key);
+      return list.isArray() ? Array.from({ length: list.length }, (_, k) => list.get(k).asNumber()) : [];
+    };
+    if (!annot.isDictionary() || annot.get("Subtype").asName() !== "Link" || values("Rect").length !== 4) return;
+    const words = lettersUnder(boxesFrom(values("QuadPoints"), values("Rect"), toPage), para);
+    if (!words) return;
+    const action = annot.get("A");
+    const uri = action.isDictionary() ? action.get("URI") : null;
+    out.push({ annot: Number(i), range: words.range, url: uri?.isString() ? uri.asString() : null });
+  });
+  return out.sort((a, b) => a.range[0] - b.range[0]);
+}
+
+/**
  * Put the annotations of the edited page back.
  * @param {PDFDocument} doc pdf-lib document
  * @param {{page: PDFPage, para: object, text: string,  (only para.toUser is needed when no paragraph was edited)
  *   written: {page: PDFPage, at: number, end: number, line: number, left: number, right: number, baseline: number}[],
  *   movedBy: (box: number[]) => {page: PDFPage, down: number}|null}} edit `written`: every new letter's place
- *   (page space); `movedBy`: where content under `box` (page space) went, null when it stayed
+ *   (page space); `movedBy`: where content under `box` (page space) went, null when it stayed; `linkAt`: each letter's
+ *   link, {keep: an index into para.links} or {url}, when the edit says so itself (null: links follow their words)
  */
-export function putAnnotsBack(doc, { page, para, text, written, movedBy }) {
+export function putAnnotsBack(doc, { page, para, text, written, movedBy, linkAt = null }) {
+  const wanted = linkAt ? linkRanges(linkAt, text) : null;
+  returnAnnots(doc, { page, para, text, written, movedBy, wanted });
+  for (const { link, range } of wanted ?? []) {
+    if (link.url) addLink(doc, { para, text, written }, range, link.url);
+  }
+}
+
+/** The stretches of text with one link: [{link, range}]. */
+function linkRanges(linkAt, text) {
+  const out = [];
+  const same = (a, b) => a.keep === b.keep && a.url === b.url;
+  linkAt.forEach((link, i) => {
+    if (!link || !text[i].trim()) return;
+    const last = out.at(-1);
+    if (last && same(last.link, link) && !linkAt.slice(last.range[1], i).some((l) => !l || !same(l, link))) last.range[1] = i + 1;
+    else out.push({ link, range: [i, i + 1] });
+  });
+  return out;
+}
+
+const LINK_REACH = [0.8, 0.25]; // a new link's box reaches this many font sizes above and below the baseline
+
+/** Add a link to `url` over the letters [start, end), one per line. */
+function addLink(doc, { para, text, written }, [start, end], url) {
+  const target = linkTo(url);
+  if (!target) return;
+  const letters = written.filter((w) => w.at >= start && w.at < end && text.slice(w.at, w.end).trim());
+  const { context } = doc;
+  for (const on of Map.groupBy(letters, (w) => w.line).values()) {
+    const { page, baseline } = on[0];
+    const box = [Math.min(...on.map((w) => w.left)), baseline - para.size * LINK_REACH[0], Math.max(...on.map((w) => w.right)), baseline + para.size * LINK_REACH[1]];
+    const annot = context.obj({ Type: "Annot", Subtype: "Link", Rect: Rect.transform(box, para.toUser), Border: [0, 0, 0], F: 4, P: page.ref,
+      A: { S: "URI", URI: PDFString.of(target.replace(/[^\x21-\x7e]|[()\\]/gu, percentCoded)) } });
+    page.node.addAnnot(context.register(annot));
+  }
+}
+const percentCoded = (c) => [...new TextEncoder().encode(c)].map((b) => `%${b.toString(16).toUpperCase()}`).join("");
+
+function returnAnnots(doc, { page, para, text, written, movedBy, wanted }) {
   const aside = page.node.lookupMaybe(name(ASIDE), PDFArray);
   page.node.delete(name(ASIDE));
   if (!aside) return;
@@ -126,7 +191,9 @@ export function putAnnotsBack(doc, { page, para, text, written, movedBy }) {
     const boxes = boxesOf(dict, toPage);
     const words = isStraight(para) && (subtype === "Link" || MARKUP.has(subtype)) ? lettersUnder(boxes, para) : null;
     if (words) {
-      const placed = follow(doc, dict, item, words, { para, text, written, subtype });
+      const known = wanted ? (para.links ?? []).findIndex((l) => l.annot === i) : -1;
+      const ranges = known === -1 ? [rangeAfter(para.text, text, words.range)].filter(Boolean) : wanted.filter((w) => w.link.keep === known).map((w) => w.range);
+      const placed = follow(doc, dict, item, words, ranges, { para, text, written, subtype });
       sent.set(item, placed[0]?.page ?? null);
       for (const p of placed) add(p.page, p.item);
       return undefined;
@@ -151,12 +218,10 @@ export function putAnnotsBack(doc, { page, para, text, written, movedBy }) {
   }
 }
 
-/** Put a link or highlight over the words it was on, wherever they are now: [{page, item}], nothing when they're gone. */
-function follow(doc, dict, item, { range, first: { box, letter } }, { para, text, written, subtype }) {
-  const now = rangeAfter(para.text, text, range);
-  if (!now) return [];
-  const letters = written.filter((w) => w.at >= now[0] && w.at < now[1] && text.slice(w.at, w.end).trim());
-  const lines = [...Map.groupBy(letters, (w) => w.line).values()].map((on) => ({ page: on[0].page, box: [
+/** Put a link or highlight over its words, which are now at `ranges`: [{page, item}], nothing when they're gone. */
+function follow(doc, dict, item, { first: { box, letter } }, ranges, { para, text, written, subtype }) {
+  const lettersIn = ([start, end]) => written.filter((w) => w.at >= start && w.at < end && text.slice(w.at, w.end).trim());
+  const lines = ranges.flatMap((range) => [...Map.groupBy(lettersIn(range), (w) => w.line).values()]).map((on) => ({ page: on[0].page, box: [
     Math.min(...on.map((w) => w.left)) - Math.max(0, letter[0] - box[0]), on[0].baseline + box[1] - letter[4],
     Math.max(...on.map((w) => w.right)) + Math.max(0, letter[0] - box[0]), on[0].baseline + box[3] - letter[4],
   ] }));

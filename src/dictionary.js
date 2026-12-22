@@ -145,11 +145,11 @@ export async function suggest(raw, load) {
 
 // ---------- keeping the dictionary on the device ----------
 
-/** Every shard the build writes (see scripts/build-dictionary.mjs). */
-export const SHARD_KEYS = [..."abcdefghijklmnopqrstuvwxyz_"];
+/** Every file the build writes: a shard per letter, and the spell check's list of words (see scripts/build-dictionary.mjs). */
+export const SHARD_KEYS = [..."abcdefghijklmnopqrstuvwxyz_", "words"];
 // stored copies carry this; change it when the files' format changes, so old copies are replaced
 const STORED = "wordnet-3.1-v1";
-const COMPLETE = `${STORED}:complete`;
+const COMPLETE = `${STORED}:complete-with-words`;
 const IN_MEMORY = 4; // parsed shards kept at once (they're 0.3–3 MB each)
 
 /** A shard's JSON text from the app's own files. */

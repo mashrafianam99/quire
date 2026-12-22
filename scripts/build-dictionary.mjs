@@ -58,10 +58,18 @@ export function buildShards(dir = wordnetDir()) {
   return shards;
 }
 
-/** Writes one JSON file per shard into `outDir`, with WordNet's licence beside them. */
+/** Every single word in the shards, the ones with the most meanings first: for the spell check. */
+export function wordList(shards) {
+  const all = [...shards.values()].flatMap((entries) => Object.keys(entries).map((word) => [word, entries[word].length]));
+  return all.filter(([word]) => /^[a-z']+$/.test(word)).sort((a, b) => b[1] - a[1]).map(([word]) => word);
+}
+
+/** Writes one JSON file per shard and the word list into `outDir`, with WordNet's licence beside them. */
 export function writeDictionary(outDir) {
   const dir = wordnetDir();
   mkdirSync(outDir, { recursive: true });
-  for (const [key, entries] of buildShards(dir)) writeFileSync(join(outDir, `${key}.json`), JSON.stringify(entries));
+  const shards = buildShards(dir);
+  for (const [key, entries] of shards) writeFileSync(join(outDir, `${key}.json`), JSON.stringify(entries));
+  writeFileSync(join(outDir, "words.json"), JSON.stringify(wordList(shards)));
   copyFileSync(join(dir, "..", "LICENSE"), join(outDir, "WORDNET-LICENSE.txt")); // the licence asks for it
 }

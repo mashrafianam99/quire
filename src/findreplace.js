@@ -1,7 +1,7 @@
 // Find and replace across the document. Words are searched paragraph by paragraph, so a match may run over
 // a line's end; a replacement is written the way an edit by hand is (textedit-pdf.js).
 import { findParagraph, replaceParagraph } from "./textedit-pdf.js";
-import { allParagraphs, openPdf } from "./textedit-read.js";
+import { allParagraphs, openPdf, readAgain } from "./textedit-read.js";
 import { addStandIns, takePlaces } from "./textedit-annots.js";
 import * as mupdf from "mupdf";
 
@@ -103,9 +103,10 @@ export async function replaceAll(bytes, chosen, replacement, onProgress = () => 
     for (const [pageIndex, onPage] of [...byPage].sort((a, b) => b[0] - a[0])) {
       let page = onePage(pdf, pageIndex);
       const before = replaced;
+      const unedited = page; // paragraphs are found there: longer lines below could make others look differently grouped
       for (const [index, matches] of [...Map.groupBy(onPage, (m) => m.para)].sort((a, b) => b[0] - a[0])) {
         try {
-          const result = await replaceIn(page, paragraphs[index], matches, replacement);
+          const result = await replaceIn(page, unedited, paragraphs[index], matches, replacement);
           page = result.bytes;
           replaced += matches.length;
           if (!result.usedOwnFont || result.fallbackChars.length) lookalikes++;
@@ -124,9 +125,10 @@ export async function replaceAll(bytes, chosen, replacement, onProgress = () => 
   }
 }
 
-/** Replace `matches` in one paragraph of a one-page document. */
-async function replaceIn(page, { text, point }, matches, replacement) {
-  const para = findParagraph(page, 0, point);
+/** Replace `matches` in one paragraph of a one-page document, `unedited` before any of its paragraphs were changed. */
+async function replaceIn(page, unedited, { text, point }, matches, replacement) {
+  const found = findParagraph(unedited, 0, point);
+  const para = found && page !== unedited && found.starts.length && found.layout.dir[0] === 1 ? readAgain(page, found) : found;
   const offset = para?.text.indexOf(text) ?? -1;
   if (offset === -1) throw new Error("the text there changed");
   const ranges = matches.map((m) => [m.start + offset, m.end + offset]).sort((a, b) => a[0] - b[0]);

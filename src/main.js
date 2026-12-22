@@ -616,6 +616,8 @@ const pictureEditor = createPictureEditor(viewer, {
   }),
 });
 
+const SLOW_EDIT = 4; // paragraphs changed together that take long enough to say so
+const EDIT_HINT = $("#text-bar .context-label").textContent;
 const textEditor = createTextEditor(viewer, $("#viewer"), {
   async find(pageIndex, point, { canAdd }) {
     let found = null;
@@ -639,13 +641,30 @@ const textEditor = createTextEditor(viewer, $("#viewer"), {
     });
     return found;
   },
-  commit: (para, { runs, align, move }, { force }) => serial(async () => {
+  async findAll(pageIndex) {
+    let found = [];
+    await serial(async () => {
+      if (!active) return;
+      const tab = active;
+      const bytes = await viewer.currentBytes(tab.bytes);
+      const { paragraphsOn } = await loadTextEdit();
+      found = paragraphsOn(bytes, pageIndex).map((para) => ({ ...para, tab, bytes }));
+    });
+    return found;
+  },
+  commit: (paras, { edits, move, close }, { force }) => serial(async () => {
+    const [para] = paras;
     if (para.tab !== active) return undefined; // the tab changed meanwhile; drop the edit
-    const { replaceParagraph } = await loadTextEdit();
+    const { replaceParagraphs } = await import("./textedit-several.js");
     let result;
+    const count = edits.filter(Boolean).length;
+    if (count >= SLOW_EDIT) {
+      toast(`Changing ${count} paragraphs…`);
+      await new Promise((resolve) => { requestAnimationFrame(() => setTimeout(resolve, 0)); }); // shown before the work holds up the page
+    }
     try {
-      result = await replaceParagraph(para.bytes, para, runs,
-        { allowOverflow: force || para.isNew === true, align, move }); // new text goes exactly where it was put
+      result = await replaceParagraphs(para.bytes, paras, edits,
+        { allowOverflow: force || para.isNew === true, move, close }); // new text goes exactly where it was put
     } catch (err) {
       if (!err.unsupported) throw err;
       toast(err.message);
@@ -654,7 +673,7 @@ const textEditor = createTextEditor(viewer, $("#viewer"), {
     if (!result.bytes) {
       const n = result.overflowLines;
       toast(`This needs about ${n} more line${n === 1 ? "" : "s"} than there's room for, and it can't continue on a new page here (it's inside a box, or the page is turned). `
-        + "Shorten it, or press Enter again to place it anyway (it will overlap the text below).");
+        + "Shorten it, or apply it again to place it anyway (it will overlap the text below).");
       return { overflowLines: n };
     }
     changeBytes(para.tab, para.bytes, result.bytes);
@@ -676,9 +695,12 @@ const textEditor = createTextEditor(viewer, $("#viewer"), {
       notes.push(`The document's font has no “${result.fallbackChars.join(" ")}”, so a similar font was used for ${result.fallbackChars.length === 1 ? "it" : "them"}.`);
     }
     if (notes.length) toast(notes.join(" "));
+    else if (count >= SLOW_EDIT) $("#toast").hidden = true;
     return undefined;
   }),
+  onNote: toast,
   onChange: () => {
+    $("#text-bar .context-label").textContent = textEditor.painting ? "Click a paragraph, or drag over several, to give them the copied style. Esc cancels." : EDIT_HINT;
     $("#edit-text").setAttribute("aria-pressed", String(textEditor.active));
     $("#text-bar").hidden = !textEditor.active;
     if (!textEditor.active) pictureEditor.close();
@@ -778,7 +800,8 @@ function startTextEditing() {
   if (!active) return;
   setTool(Tool.SELECT);
   textEditor.start();
-  toast("Click text or a picture to change it, or an empty spot to add new text. Enter applies, Shift+Enter adds a line break, Esc cancels.");
+  if (document.documentElement.classList.contains("android")) toast("Tap text or a picture to change it, or an empty spot to add new text. ✓ applies.");
+  else toast("Click text or a picture to change it, drag over several paragraphs, or click an empty spot to add new text. Ctrl+Enter applies, Shift+Enter adds a line break, Esc cancels.");
 }
 
 const printActive = () => serial(async () => {

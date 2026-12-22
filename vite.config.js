@@ -18,7 +18,7 @@ cpSync("node_modules/@tesseract.js-data/eng/4.0.0_best_int/eng.traineddata.gz",
   "public/tesseract/lang/eng.traineddata.gz");
 
 // The dictionary works offline too: WordNet packed into per-letter files (a few seconds, once).
-if (!existsSync("public/dictionary/a.json")) writeDictionary("public/dictionary");
+if (!existsSync("public/dictionary/words.json")) writeDictionary("public/dictionary");
 
 export default defineConfig({
   base: "./", // relative paths so the same build works inside the Tauri shell later

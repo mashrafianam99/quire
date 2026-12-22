@@ -170,6 +170,23 @@ function lettersOf(pdf, font, wanted) {
 
 const KEEP_KEY = "QuireFonts"; // on the page while it's edited, so the fonts survive removing their text
 
+/** Tie a font to the page under a key of its own, which is returned. */
+function tie(pdf, page, { name, ref }) {
+  const pageObject = page.getObject();
+  if (!pageObject.get(KEEP_KEY).isDictionary()) pageObject.put(KEEP_KEY, pdf.newDictionary());
+  const key = `F${ref.asIndirect() || name}`;
+  pageObject.get(KEEP_KEY).put(key, ref);
+  return key;
+}
+
+/** Tie the fonts called `rawNames` to the page, for words of theirs that another paragraph will get: their keys. */
+export const tieFonts = (pdf, page, fonts, rawNames) => fonts.filter((f) => rawNames.some((raw) => raw && isNamed(f.name, raw))).map((f) => tie(pdf, page, f));
+
+/** Give the page the fonts tied to it under `keys`, so they stay although nothing is written in them yet. */
+export function leaveOnPage(page, kept, keys) {
+  for (const key of keys) if (kept.has(key)) page.node.setFontDictionary(PDFName.of(`Quire${key}`), kept.get(key));
+}
+
 /**
  * What's needed to write `pieces` of text in the font `rawName` after its old letters are gone: which of the
  * page's fonts has which letter, and the font file for the rest. Also ties those fonts to the page.
@@ -186,11 +203,7 @@ export function collectFont(pdf, page, fonts, rawName, pieces) {
     try {
       const letters = new Map([...lettersOf(pdf, ref, wanted)].filter(([c]) => isWanted(c, wanted)));
       if (letters.size) {
-        const pageObject = page.getObject();
-        if (!pageObject.get(KEEP_KEY).isDictionary()) pageObject.put(KEEP_KEY, pdf.newDictionary());
-        const key = `F${ref.asIndirect() || name}`;
-        pageObject.get(KEEP_KEY).put(key, ref);
-        own.push({ key, letters });
+        own.push({ key: tie(pdf, page, { name, ref }), letters });
         for (const c of letters.keys()) wanted.delete(c);
       }
     } catch { /* malformed font: its file or a standard font is the designed fallback */ }
@@ -287,7 +300,7 @@ const LONGEST_LIGATURE = 3; // "ffi"
 
 /**
  * Fonts to write `pieces` of text in `style` with, in the pdf-lib document `doc`; `kept` is from
- * takeKeptFonts; `withBangla`: whether the text these pieces are from has any. `glyphs(piece)` splits a piece into [{text, font, drawn?}], one per glyph.
+ * takeKeptFonts, and `sources` from collectFont, with `spare` like its `own` for the font the text had; `withBangla`: whether the text these pieces are from has any. `glyphs(piece)` splits a piece into [{text, font, drawn?}], one per glyph.
  */
 export async function pickFonts(doc, kept, sources, style, pieces, withBangla) {
   if (!withBangla) return pickLetterFonts(doc, kept, sources, style, pieces);
@@ -308,13 +321,18 @@ export async function pickFonts(doc, kept, sources, style, pieces, withBangla) {
   return { ...others, glyphs: (piece) => parts(piece).flatMap(({ text, isBangla }) => (isBangla ? syllables(text) : others.glyphs(text))) };
 }
 
-async function pickLetterFonts(doc, kept, { own, file }, style, pieces) {
-  const codedFor = new Map(); // letter or ligature -> font
-  for (const { key, letters } of own) {
-    if (!kept.has(key)) continue;
-    const font = codedFont(kept.get(key), key, letters);
-    for (const c of letters.keys()) if (!codedFor.has(c)) codedFor.set(c, font);
-  }
+async function pickLetterFonts(doc, kept, { own, file, spare = [] }, style, pieces) {
+  const coded = (sources) => { // letter or ligature -> font
+    const out = new Map();
+    for (const { key, letters } of sources) {
+      if (!kept.has(key)) continue;
+      const font = codedFont(kept.get(key), key, letters);
+      for (const c of letters.keys()) if (!out.has(c)) out.set(c, font);
+    }
+    return out;
+  };
+  const codedFor = coded(own);
+  const spareFor = coded(spare); // what the letters were written in: a symbol no other font has stays as it was
   const split = (text) => {
     const units = [...text];
     const out = [];
@@ -339,7 +357,8 @@ async function pickLetterFonts(doc, kept, { own, file }, style, pieces) {
   const missing = letters.filter((c) => !fromOwn(c));
   const fallback = missing.length ? await doc.embedFont(standardFont(style)) : null;
   const fallbackSet = new Set(fallback?.getCharacterSet() ?? []);
-  const unsupported = missing.filter((c) => !fallbackSet.has(c.codePointAt(0)));
+  const isSpare = (c) => !fallbackSet.has(c.codePointAt(0)) && spareFor.has(c);
+  const unsupported = missing.filter((c) => !fallbackSet.has(c.codePointAt(0)) && !isSpare(c));
   if (unsupported.length) {
     throw Object.assign(new Error(unsupported.includes("\ufffd")
       ? "This PDF doesn't say which letter stands where you see \ufffd. Type the right letter over it first."
@@ -347,8 +366,8 @@ async function pickLetterFonts(doc, kept, { own, file }, style, pieces) {
   }
   const inked = letters.filter((c) => c.trim());
   return {
-    glyphs: (piece) => split(piece).map((text) => ({ text, font: fromOwn(text) ?? fallback })),
+    glyphs: (piece) => split(piece).map((text) => ({ text, font: fromOwn(text) ?? (isSpare(text) ? spareFor.get(text) : fallback) })),
     usedOwn: !inked.length || inked.some(fromOwn),
-    usedFallback: missing.filter((c) => c.trim()),
+    usedFallback: missing.filter((c) => c.trim() && !isSpare(c)),
   };
 }
