@@ -7,20 +7,6 @@ import * as mupdf from "mupdf";
 import { PDFDict, PDFHexString, PDFName, StandardFonts } from "pdf-lib";
 import fontkit from "@pdf-lib/fontkit";
 
-// The font's name decides its look; MuPDF's serif flag is unreliable (Word marks Lexend, a sans, as serif).
-const SERIF = /times|georgia|garamond|cambria|book ?antiqua|palatino|minion|baskerville|serif/i;
-const MONO = /mono|courier|consol|menlo/i;
-export function describeFont(rawName, bold = false, italic = false, mono = false) {
-  const name = rawName.replace(/^[A-Z]{6}\+/, ""); // drop the subset tag, e.g. "BAAAAA+"
-  return {
-    rawName,
-    name,
-    bold: bold || /bold|black|heavy|semibold/i.test(name),
-    italic: italic || /italic|oblique/i.test(name),
-    family: mono || MONO.test(name) ? "mono" : SERIF.test(name) && !/sans/i.test(name) ? "serif" : "sans",
-  };
-}
-
 // ---------- the page's fonts ----------
 
 const FZ_NAME_MAX = 31; // MuPDF cuts font names to this length

@@ -2,10 +2,12 @@
 // findParagraph groups the clicked line with its neighbours and records the paragraph's styles, spacing,
 // alignment and geometry, and what lies below it.
 import * as mupdf from "mupdf";
-import { describeFont } from "./textedit-fonts.js";
+import { describeFont } from "./fontnames.js";
+import { pageFonts } from "./textedit-fonts.js";
 
 const { Matrix, Rect } = mupdf;
-const REMOVE_INSET = 0.2;        // shrink each line's removal box so neighbouring lines are untouched
+const MAX_BUSY_MS = 40;
+const REMOVE_INSET = 0.4;        // how much of a letter's height is left out above and below the strip that removes it
 const SAME_SIZE = 0.1;           // lines of one paragraph differ in font size by at most 10%
 const LEADING_RANGE = [0.9, 2];  // baseline gap, in font sizes, for consecutive paragraph lines
 const LEADING_SLACK = 0.2;       // ...and each gap matches the first one within 0.2 font sizes
@@ -30,11 +32,11 @@ export function openPdf(bytes) {
 // ---------- reading lines ----------
 
 /** Visual lines and image boxes of a page in MuPDF page space (top-left origin, y down). */
-function readPage(page) {
+function readPage(page, text = page.toStructuredText("preserve-whitespace,preserve-images")) {
   const raw = [];
   const images = [];
   let line = null;
-  page.toStructuredText("preserve-whitespace,preserve-images").walk({
+  text.walk({
     onImageBlock(bbox) { images.push(bbox); },
     beginLine(bbox, wmode, dir) { line = { bbox, wmode, dir, chars: [] }; },
     onChar(c, origin, font, size, quad, color) {
@@ -299,7 +301,9 @@ function alignmentOf(lines, drawings, para, [px0, , px1]) {
   const others = lines.filter((l) => !para.includes(l) && l.horizontal && l.text.trim());
   const lefts = para.slice(1).every((l) => near(l.left, para[1].left)); // all but a first line's indent
   if (para.length > 1 && !lefts || para.length === 2 && !near(first.left, para[1].left)) {
-    const setting = pairSetting(lines, drawings, first, para[1]);
+    // compared with the line that starts furthest from the first: nearly equal lines don't tell
+    const far = para.reduce((a, b) => (Math.abs(b.left - first.left) > Math.abs(a.left - first.left) ? b : a));
+    const setting = pairSetting(lines, drawings, first, far);
     if (setting?.align === "right") return { align: "right", column: [rightColumnStart(lines, para), first.right] };
     if (setting) return { align: "center", column: centredColumn(lines, drawings, para, mid(first)) };
   }
@@ -493,7 +497,8 @@ function blockBelow(lines, images, drawings, para, bounds, withDecorations = tru
   const floor = footer !== null && footer > top ? footer : py1;
   const colLeft = Math.min(...para.map((l) => l.bbox[0]));
   const colRight = Math.max(...para.map((l) => l.bbox[2]));
-  const under = lines.filter((l) => !para.includes(l) && l.bbox[1] >= top && l.bbox[1] < floor);
+  // (tightly set lines overlap a little, so a line is below when most of it is)
+  const under = lines.filter((l) => !para.includes(l) && (l.bbox[1] + l.bbox[3]) / 2 >= top && l.bbox[1] < floor);
   const leftOf = under.filter((l) => l.bbox[2] <= colLeft).map((l) => l.bbox[2]);
   const rightOf = under.filter((l) => l.bbox[0] >= colRight).map((l) => l.bbox[0]);
   let x0 = leftOf.length ? (Math.max(...leftOf) + colLeft) / 2 : px0;
@@ -549,7 +554,8 @@ function blockBelow(lines, images, drawings, para, bounds, withDecorations = tru
     ceiling: Math.max(py0, ...above.map((b) => b[3])),
     deco: deco?.rect ?? null, // page space; its part above the cut is redrawn, a slice of it stretched
     // what's in the block, [top, bottom] each, so it can be split between two pages at a gap
-    items: [...content, ...drawings.filter(([a, b, c, d]) => b >= cut && d <= floor && a < x1 && c > x0)]
+    items: [...content, ...under.map((l) => l.bbox).filter(([a, , c]) => a < x1 && c > x0),
+      ...drawings.filter(([a, b, c, d]) => b >= cut && d <= floor && a < x1 && c > x0)]
       .filter(([, b]) => b >= cut).map(([, b, , d]) => [b, d]),
   };
 }
@@ -562,6 +568,13 @@ function contentTop(lines, images, [, py0]) {
 
 // ---------- public: find ----------
 
+/** Everything read from a page that finding its paragraphs needs. */
+function readAll(page) {
+  let fonts = [];
+  try { fonts = [...new Set(pageFonts(page).map((f) => f.name))]; } catch { /* malformed resources: standard fonts */ }
+  return { ...readPage(page), bounds: page.getBounds(), drawings: readDrawings(page), toUser: Matrix.invert(page.getTransform()), fonts };
+}
+
 const inside = ([x0, y0, x1, y1], [x, y]) => x >= x0 && x <= x1 && y >= y0 && y <= y1;
 
 /**
@@ -573,77 +586,179 @@ export function findParagraph(bytes, pageIndex, point) {
   const pdf = openPdf(bytes);
   try {
     const page = pdf.loadPage(pageIndex);
-    const toPage = page.getTransform();
-    const toUser = Matrix.invert(toPage);
-    const p = apply(toPage, point);
-    const { lines, images } = readPage(page);
-    const clicked = lines.find((l) => inside(l.bbox, p));
+    const p = apply(page.getTransform(), point);
+    const read = readAll(page);
+    const clicked = read.lines.find((l) => inside(l.bbox, p));
     if (!clicked) return null;
     if (clicked.wmode !== 0) throw new Error("Vertical text can't be edited yet.");
+    return describeParagraph(read, pageIndex, clicked, p);
+  } finally {
+    pdf.destroy();
+  }
+}
 
-    const bounds = page.getBounds();
-    const drawings = readDrawings(page);
-    const para = collectParagraph(lines, clicked, bounds, drawings);
-    const { text, starts, original, runs, styles } = joinLines(para);
-    const [dx, dy] = clicked.dir;
-    const along = ([x, y]) => x * dx + y * dy;
-    const caretInLine = clicked.chars.filter((ch) => {
-      const q = ch.quad;
-      return along([(q[0] + q[2]) / 2, (q[1] + q[3]) / 2]) < along(p);
-    }).length;
-    const lineIndex = para.indexOf(clicked);
-    const caret = Math.min(text.length, Math.max(0, starts[lineIndex] + caretInLine));
+/**
+ * Boxes that remove a line's letters. A letter goes when a box touches it at all, so each is a thin strip through
+ * the middle of letters of one height: neighbouring lines stay, even where they overlap this one.
+ */
+function removalRects({ chars, dir }) {
+  const across = Math.abs(dir[1]) > Math.abs(dir[0]) ? 0 : 1; // the line runs down the page: its neighbours are left and right
+  const rects = [];
+  for (const { quad: q } of chars) {
+    const box = [Math.min(q[0], q[2], q[4], q[6]), Math.min(q[1], q[3], q[5], q[7]), Math.max(q[0], q[2], q[4], q[6]), Math.max(q[1], q[3], q[5], q[7])];
+    const last = rects.at(-1);
+    if (last && Math.abs(last[across] - box[across]) < 0.1 && Math.abs(last[across + 2] - box[across + 2]) < 0.1) {
+      last[1 - across] = Math.min(last[1 - across], box[1 - across]);
+      last[3 - across] = Math.max(last[3 - across], box[3 - across]);
+    } else {
+      rects.push(box);
+    }
+  }
+  return rects.map((r) => {
+    const inset = (r[across + 2] - r[across]) * REMOVE_INSET;
+    return across ? [r[0], r[1] + inset, r[2], r[3] - inset] : [r[0] + inset, r[1], r[2] - inset, r[3]];
+  });
+}
 
-    const first = para[0];
-    const leading = para.length > 1
-      ? (para.at(-1).baseline - first.baseline) / (para.length - 1) : nearbyLeading(lines, first);
-    const { align, column } = alignmentOf(lines, drawings, para, bounds);
-    const right = column?.[1] ?? (first.horizontal ? columnRight(lines, para, bounds) : Infinity);
-    const bodyLeft = para[1]?.left ?? first.left;
-    const editLeft = Math.min(first.left, bodyLeft, column?.[0] ?? Infinity);
-    const top = Math.min(...para.map((l) => l.bbox[1]));
-    const bottom = Math.max(...para.map((l) => l.bbox[3]));
-    const editRight = Number.isFinite(right) ? right : Math.max(...para.map((l) => l.bbox[2]));
-    const [ux, uy] = [toUser[0] * dx + toUser[2] * dy, toUser[1] * dx + toUser[3] * dy];
-    const below = first.horizontal ? blockBelow(lines, images, drawings, para, bounds) : null;
-    const footer = footerTop(lines, bounds);
+/** The paragraph the line `clicked` belongs to, with everything replaceParagraph needs; `p` is the click (page space). */
+function describeParagraph({ lines, images, bounds, drawings, toUser, fonts }, pageIndex, clicked, p) {
+  const para = collectParagraph(lines, clicked, bounds, drawings);
+  const { text, starts, original, runs, styles } = joinLines(para);
+  const [dx, dy] = clicked.dir;
+  const along = ([x, y]) => x * dx + y * dy;
+  const caretInLine = clicked.chars.filter((ch) => {
+    const q = ch.quad;
+    return along([(q[0] + q[2]) / 2, (q[1] + q[3]) / 2]) < along(p);
+  }).length;
+  const lineIndex = para.indexOf(clicked);
+  const caret = Math.min(text.length, Math.max(0, starts[lineIndex] + caretInLine));
 
+  const first = para[0];
+  const leading = para.length > 1
+    ? (para.at(-1).baseline - first.baseline) / (para.length - 1) : nearbyLeading(lines, first);
+  const { align, column } = alignmentOf(lines, drawings, para, bounds);
+  const right = column?.[1] ?? (first.horizontal ? columnRight(lines, para, bounds) : Infinity);
+  const bodyLeft = para[1]?.left ?? first.left;
+  const editLeft = Math.min(first.left, bodyLeft, column?.[0] ?? Infinity);
+  const top = Math.min(...para.map((l) => l.bbox[1]));
+  const bottom = Math.max(...para.map((l) => l.bbox[3]));
+  const editRight = Number.isFinite(right) ? right : Math.max(...para.map((l) => l.bbox[2]));
+  const [ux, uy] = [toUser[0] * dx + toUser[2] * dy, toUser[1] * dx + toUser[3] * dy];
+  const below = first.horizontal ? blockBelow(lines, images, drawings, para, bounds) : null;
+  const footer = footerTop(lines, bounds);
+
+  return {
+    pageIndex,
+    text,
+    caret,
+    fonts, // the raw names of the page's fonts
+    lineCount: para.length,
+    rect: Rect.transform([editLeft, top, editRight, bottom], toUser),
+    removeRects: para.flatMap(removalRects),
+    layout: {
+      firstPage: first.horizontal ? [first.left, first.baseline] : first.chars[0].origin, // first baseline start, page space
+      firstLeft: first.left, bodyLeft, right, leading, dir: clicked.dir,
+      baselines: first.horizontal ? para.map((l) => l.baseline - first.baseline) : [0], // each line's, below the first
+      align, columnLeft: column?.[0], // "left", "center", "right" or "justify"; where a centred or right column starts
+      spaceBelow: spaceBelow(lines, para, bounds),
+      below,
+      // for flowing onto a new page: how low text may go, where a page's content starts, and how
+      // far the first baseline sits below the paragraph's top
+      limit: below?.limit ?? (footer !== null && footer > bottom ? footer - first.size : bounds[3]),
+      contentTop: contentTop(lines, images, bounds),
+      ascent: first.chars[0].origin[1] - first.bbox[1],
+    },
+    toUser,
+    angle: (Math.atan2(uy, ux) * 180) / Math.PI,
+    size: first.size,
+    color: first.color,
+    font: first.font,
+    runs, // [{text, style}] covering `text`; style indexes `styles`
+    original, // where the text's lines and letters are now (see joinLines), so unchanged lines can stay exactly so
+    styles: styles.map((s) => ({ ...s, spacing: spacingOf(s.key, lines, para, align) })), // [{font, size, color, rise, spacing}]
+  };
+}
+
+const NEW_TEXT = { size: 12, color: [0], font: { ...describeFont("Helvetica"), rawName: null } };
+const NEW_TEXT_MARGIN = 36;    // pt; new text wraps this far from the page's edge...
+const NEW_TEXT_MIN_WIDTH = 6;  // ...but gets at least this many font sizes of room
+const ASCENT = 0.8;            // a letter reaches about this many font sizes above its baseline
+const DEPTH = 0.25;            // ...and this many below
+
+/**
+ * An empty paragraph to type new text into, starting at `point` (PDF user space) and looking like the text
+ * nearest to it. Same shape as findParagraph's result. `isPicture`: the page shows pictures but no text (a scan).
+ */
+export function newParagraph(bytes, pageIndex, point) {
+  const pdf = openPdf(bytes);
+  try {
+    const page = pdf.loadPage(pageIndex);
+    const [x, y] = apply(page.getTransform(), point);
+    const { lines, images, bounds, toUser, fonts } = readAll(page);
+    const shown = lines.filter((l) => l.horizontal && l.text.trim());
+    const away = ({ bbox: [x0, y0, x1, y1] }) => Math.hypot(Math.max(x0 - x, 0, x - x1), Math.max(y0 - y, 0, y - y1));
+    const model = shown.length ? shown.reduce((a, b) => (away(b) < away(a) ? b : a)) : null;
+    const isIcon = model?.font.name.startsWith("Type3 (");
+    const { size, color, font } = model && !isIcon ? model : { ...NEW_TEXT, ...(model && { size: model.size, color: model.color }) };
+    const baseline = y + size * (ASCENT - DEPTH) / 2; // the click is the middle of the line
+    const [top, bottom] = [baseline - size * ASCENT, baseline + size * DEPTH];
+    const beside = shown.filter((l) => l.left > x && l.bbox[1] < bottom && l.bbox[3] > top).map((l) => l.left - size / 2);
+    const right = Math.min(bounds[2], Math.max(x + size * NEW_TEXT_MIN_WIDTH, Math.min(bounds[2] - NEW_TEXT_MARGIN, ...beside)));
+    const nextTop = Math.min(bounds[3], ...shown.filter((l) => l.bbox[1] > y && l.bbox[0] < right && l.bbox[2] > x).map((l) => l.bbox[1]));
+    const [ux, uy] = [toUser[0], toUser[1]];
     return {
-      pageIndex,
-      text,
-      caret,
-      lineCount: para.length,
-      rect: Rect.transform([editLeft, top, editRight, bottom], toUser),
-      removeRects: para.map(({ bbox: [x0, y0, x1, y1], dir }) => {
-        if (Math.abs(dir[1]) > Math.abs(dir[0])) { // the line runs down the page: its neighbours are left and right
-          const inset = (x1 - x0) * REMOVE_INSET;
-          return [x0 + inset, y0, x1 - inset, y1];
-        }
-        const inset = (y1 - y0) * REMOVE_INSET;
-        return [x0, y0 + inset, x1, y1 - inset];
-      }),
+      pageIndex, text: "", caret: 0, fonts, isNew: true, isPicture: !shown.length && images.length > 0,
+      lineCount: 1,
+      rect: Rect.transform([x, top, right, bottom], toUser),
+      removeRects: [],
       layout: {
-        firstPage: first.horizontal ? [first.left, first.baseline] : first.chars[0].origin, // first baseline start, page space
-        firstLeft: first.left, bodyLeft, right, leading, dir: clicked.dir,
-        baselines: first.horizontal ? para.map((l) => l.baseline - first.baseline) : [0], // each line's, below the first
-        align, columnLeft: column?.[0], // "left", "center", "right" or "justify"; where a centred or right column starts
-        spaceBelow: spaceBelow(lines, para, bounds),
-        below,
-        // for flowing onto a new page: how low text may go, where a page's content starts, and how
-        // far the first baseline sits below the paragraph's top
-        limit: below?.limit ?? (footer !== null && footer > bottom ? footer - first.size : bounds[3]),
-        contentTop: contentTop(lines, images, bounds),
-        ascent: first.chars[0].origin[1] - first.bbox[1],
+        firstPage: [x, baseline], firstLeft: x, bodyLeft: x, right, dir: [1, 0], baselines: [0],
+        leading: model ? nearbyLeading(lines, model) : size * DEFAULT_LEADING,
+        align: "left", columnLeft: undefined, spaceBelow: nextTop - bottom, below: null,
+        limit: bounds[3], contentTop: contentTop(lines, images, bounds), ascent: size * ASCENT,
       },
-      toUser,
-      angle: (Math.atan2(uy, ux) * 180) / Math.PI,
-      size: first.size,
-      color: first.color,
-      font: first.font,
-      runs, // [{text, style}] covering `text`; style indexes `styles`
-      original, // where the text's lines and letters are now (see joinLines), so unchanged lines can stay exactly so
-      styles: styles.map((s) => ({ ...s, spacing: spacingOf(s.key, lines, para, align) })), // [{font, size, color, rise, spacing}]
+      toUser, angle: (Math.atan2(uy, ux) * 180) / Math.PI,
+      size, color, font,
+      runs: [], original: { lines: [], advances: [], joined: [] },
+      styles: [{ font, size, color, rise: 0, spacing: { pairs: new Map(), track: 0, space: null } }],
     };
+  } finally {
+    pdf.destroy();
+  }
+}
+
+/**
+ * Every paragraph of the document that can be edited, page by page, top to bottom:
+ * [{pageIndex, text, runs, point}]. `point` (PDF user space) finds it again with findParagraph.
+ * A long document takes seconds, so it pauses now and then to keep the app responsive.
+ */
+export async function allParagraphs(bytes) {
+  const pdf = openPdf(bytes);
+  try {
+    const out = [];
+    let since = performance.now();
+    for (let pageIndex = 0; pageIndex < pdf.countPages(); pageIndex++) {
+      if (performance.now() - since > MAX_BUSY_MS) {
+        await new Promise((resolve) => setTimeout(resolve));
+        since = performance.now();
+      }
+      const page = pdf.loadPage(pageIndex);
+      // only what the page itself draws: words in notes and form fields aren't page text
+      const { lines } = readPage(page, page.toDisplayList(false).toStructuredText("preserve-whitespace"));
+      const [bounds, drawings, toUser] = [page.getBounds(), readDrawings(page), Matrix.invert(page.getTransform())];
+      const seen = new Set();
+      for (const line of lines) {
+        if (seen.has(line) || line.wmode !== 0 || !line.text.trim()) continue;
+        const para = collectParagraph(lines, line, bounds, drawings);
+        // grouping from another line can reach lines already listed; those words must not be found twice
+        const own = para.some((l) => seen.has(l)) ? [line] : para;
+        for (const l of own) seen.add(l);
+        const { quad: q } = line.chars.find((ch) => ch.c.trim());
+        const { text, runs } = joinLines(own);
+        out.push({ pageIndex, text, runs, point: apply(toUser, [(q[0] + q[2] + q[4] + q[6]) / 4, (q[1] + q[3] + q[5] + q[7]) / 4]) });
+      }
+    }
+    return out;
   } finally {
     pdf.destroy();
   }

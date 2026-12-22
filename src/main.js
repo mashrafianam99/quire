@@ -5,6 +5,7 @@ import { askForSignature } from "./signature.js";
 import { printPdf } from "./print.js";
 import { createRedactor } from "./redact.js";
 import { createTextEditor } from "./textedit.js";
+import { createReplacer, signature } from "./findreplace-ui.js";
 import { createDefiner } from "./define.js";
 import { createFormDesigner } from "./formdesign.js";
 import { createThemeMenu } from "./theme.js";
@@ -103,7 +104,7 @@ async function stashActive() {
 }
 
 let atHome = false;
-function goHome() { atHome = true; renderTabs(); }
+function goHome() { atHome = true; replacer.close(); renderTabs(); }
 
 /** Show an open tab; the one already loaded behind the start screen comes back as it was, without reopening. */
 async function showTab(tab) {
@@ -135,6 +136,7 @@ async function activateNow(tab, { keepView = false } = {}) {
     thumbs.setActive(viewer.view.page);
     if (searchInput.value) viewer.find(searchInput.value);
     activeDoc = doc;
+    replacer.refresh();
     return doc;
   } catch (err) {
     if (!(err instanceof CancelledError)) toast(`Couldn't open “${tab.name}”: ${err.message}`);
@@ -159,7 +161,7 @@ async function removeTabNow(tab) {
     active = null;
     const next = tabs[Math.min(i, tabs.length - 1)];
     if (next) await activateNow(next);
-    else { thumbs?.destroy(); thumbs = null; activeDoc = null; await viewer.close(); }
+    else { thumbs?.destroy(); thumbs = null; activeDoc = null; replacer.close(); await viewer.close(); }
   }
   renderTabs();
 }
@@ -599,21 +601,24 @@ const applyRedaction = () => serial(async () => {
 // ---------- edit text ----------
 const loadTextEdit = () => import("./textedit-pdf.js"); // MuPDF is large; load only when used
 const textEditor = createTextEditor(viewer, $("#viewer"), {
-  async find(pageIndex, point) {
+  async find(pageIndex, point, { canAdd }) {
     let found = null;
     await serial(async () => {
       if (!active) return;
       const tab = active;
       const bytes = await viewer.currentBytes(tab.bytes);
-      const para = (await loadTextEdit()).findParagraph(bytes, pageIndex, point);
-      if (!para) { toast("No text there. Click on a line of text."); return; }
+      const { findParagraph, newParagraph } = await loadTextEdit();
+      const para = findParagraph(bytes, pageIndex, point) ?? (canAdd ? newParagraph(bytes, pageIndex, point) : null);
+      if (!para) return;
+      if (para.isPicture) toast("This page is a picture. To change the words in it, use Tools → Recognize text first; what you type here is added on top.");
       found = { ...para, tab, bytes }; // replace exactly what was read
     });
     return found;
   },
-  commit: (para, text, { force }) => serial(async () => {
+  commit: (para, { runs, align, move }, { force }) => serial(async () => {
     if (para.tab !== active) return undefined; // the tab changed meanwhile; drop the edit
-    const result = await (await loadTextEdit()).replaceParagraph(para.bytes, para, text, { allowOverflow: force });
+    const result = await (await loadTextEdit()).replaceParagraph(para.bytes, para, runs,
+      { allowOverflow: force || para.isNew === true, align, move }); // new text goes exactly where it was put
     if (!result.bytes) {
       const n = result.overflowLines;
       toast(`This needs about ${n} more line${n === 1 ? "" : "s"} than there's room for, and it can't continue on a new page here (it's inside a box, or the page is turned). `
@@ -625,7 +630,7 @@ const textEditor = createTextEditor(viewer, $("#viewer"), {
     textEditor.start(); // reopening the document ended the mode; stay in it for the next paragraph
     const notes = [];
     if (result.newPage !== null) notes.push(`It didn't all fit, so the rest continues on a new page ${result.newPage + 1}.`);
-    if (result.overflows) notes.push("The paragraph grew and may now overlap the text below it.");
+    if (result.overflows) notes.push("The text may now overlap what's below it.");
     if (!result.usedOwnFont) notes.push("This document's font couldn't be reused, so a similar standard font was used.");
     else if (result.fallbackChars.length) {
       notes.push(`The document's font has no “${result.fallbackChars.join(" ")}”, so a similar font was used for ${result.fallbackChars.length === 1 ? "it" : "them"}.`);
@@ -633,12 +638,58 @@ const textEditor = createTextEditor(viewer, $("#viewer"), {
     if (notes.length) toast(notes.join(" "));
     return undefined;
   }),
-  onChange: () => { $("#edit-text").setAttribute("aria-pressed", String(textEditor.active)); syncSelectButton(); },
+  onChange: () => {
+    $("#edit-text").setAttribute("aria-pressed", String(textEditor.active));
+    $("#text-bar").hidden = !textEditor.active;
+    syncSelectButton();
+  },
 });
 
+// ---------- find & replace ----------
+const loadReplace = () => import("./findreplace.js"); // MuPDF is large; load only when used
+const refit = () => { if (viewer.fitsWidth) viewer.fitWidth(); }; // the page re-fits when a panel narrows the view
+const replacer = createReplacer($(".workspace"), {
+  async find(query, options) {
+    let found = null;
+    await serial(async () => {
+      // (unsaved notes aren't in these bytes, but they don't change the page's words either)
+      if (active) found = await (await loadReplace()).findAll(active.bytes, query, options);
+    });
+    return found;
+  },
+  replace: ({ query, options, ids, seen, replacement }, onProgress) => serial(async () => {
+    if (!active) return;
+    const tab = active;
+    const { findAll, replaceAll } = await loadReplace();
+    const before = await viewer.currentBytes(tab.bytes);
+    const matches = await findAll(before, query, options);
+    if (signature(matches) !== seen) { toast("The document changed meanwhile. Check the list, then replace again."); return; }
+    const nextFrame = () => new Promise((resolve) => setTimeout(resolve)); // let the progress show
+    const { bytes, replaced, lookalikes, problems } = await replaceAll(before, matches.filter((m) => ids.has(m.id)), replacement,
+      (done, total) => { onProgress(done, total); return nextFrame(); });
+    if (replaced) {
+      const wasEditingText = textEditor.active;
+      changeBytes(tab, before, bytes);
+      await activateNow(tab, { keepView: true });
+      if (wasEditingText) textEditor.start(); // reopening ended the mode
+    }
+    const missed = ids.size - replaced;
+    toast(`${replaced ? `Replaced ${replaced}. Undo brings ${replaced === 1 ? "it" : "them all"} back.` : "Nothing was replaced."}`
+      + (lookalikes ? ` In ${plural(lookalikes, "place")} the document's font lacks some of the letters, so a similar one was used.` : "")
+      + (missed ? ` ${missed} couldn't be changed: ${problems.join("; ")}.` : ""));
+  }),
+  goTo: (pageIndex) => viewer.goToPage(pageIndex + 1),
+  onChange: () => {},
+  onResize: refit,
+});
+function openReplacer() {
+  if (!active || atHome) return;
+  formDesigner.stop(); // its panel is in the same place
+  replacer.open();
+}
+
 // Double-click a word while reading (Select tool, no edit mode) to look it up offline.
-createDefiner($("#viewer"), $(".workspace"), () => currentTool === Tool.SELECT && !redactor.active && !textEditor.active && !formDesigner.active,
-  () => { if (viewer.fitsWidth) viewer.fitWidth(); }); // the page re-fits when the panel narrows the view
+createDefiner($("#viewer"), $(".workspace"), () => currentTool === Tool.SELECT && !redactor.active && !textEditor.active && !formDesigner.active && !replacer.active, refit);
 
 // ---------- form designer ----------
 const loadForms = () => import("./forms.js"); // pdf-lib's form code is only needed while designing
@@ -666,12 +717,13 @@ const formDesigner = createFormDesigner(viewer, $("#viewer"), $(".workspace"), {
   update: (name, changes) => editForm(async (f, b) => [await f.updateField(b, name, changes)]),
   remove: (name) => editForm(async (f, b) => [await f.removeField(b, name)]),
   onChange: syncFormBar,
-  onResize: () => { if (viewer.fitsWidth) viewer.fitWidth(); }, // the page re-fits beside the panel
+  onResize: refit,
 });
 
 function startFormDesign() {
   if (!active) return;
   setTool(Tool.SELECT);
+  replacer.close();
   formDesigner.start();
   toast("Drag on the page to add the chosen field (or just click). Click a field to change it, drag it to move it, drag its corner to resize. Delete removes it.");
 }
@@ -685,8 +737,7 @@ function startTextEditing() {
   if (!active) return;
   setTool(Tool.SELECT);
   textEditor.start();
-  toast("Click any text to edit its paragraph. Enter applies, Shift+Enter adds a line break, "
-    + "Ctrl+B / Ctrl+I / Ctrl+U or the bar above the box: bold, italic, underline, colour. Esc cancels.");
+  toast("Click text to change it, or an empty spot to add new text. Enter applies, Shift+Enter adds a line break, Esc cancels.");
 }
 
 const printActive = () => serial(async () => {
@@ -753,6 +804,8 @@ $("#form-design").onclick = () => (formDesigner.active ? formDesigner.stop() : s
 $("#form-done").onclick = () => formDesigner.stop();
 for (const b of document.querySelectorAll("[data-field-type]")) b.onclick = () => formDesigner.setType(b.dataset.fieldType);
 $("#edit-text").onclick = () => (textEditor.active ? textEditor.stop() : startTextEditing());
+$("#find-replace").onclick = openReplacer;
+$("#text-find-replace").onclick = openReplacer;
 $("#redact-apply").onclick = applyRedaction;
 $("#redact-cancel").onclick = () => redactor.stop();
 const imageInput = $("#image-input");
@@ -794,6 +847,7 @@ document.addEventListener("keydown", (e) => {
   else if (mod && e.key === "s") { e.preventDefault(); saveActive(); }
   else if (mod && e.key === "p") { e.preventDefault(); printActive(); }
   else if (mod && e.key === "f") { e.preventDefault(); searchInput.focus(); searchInput.select(); }
+  else if (mod && key === "h") { e.preventDefault(); openReplacer(); }
   else if (mod && (e.key === "=" || e.key === "+")) { e.preventDefault(); viewer.zoomIn(); }
   else if (mod && e.key === "-") { e.preventDefault(); viewer.zoomOut(); }
   else if (e.key === "Escape" && document.activeElement === document.body) setTool(Tool.SELECT);

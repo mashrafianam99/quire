@@ -373,14 +373,14 @@ button, input { font: inherit; color: inherit; }
 .viewer.text-editing .annotationLayer,
 .viewer.text-editing .annotationEditorLayer { pointer-events: none; }
 .text-edit-box {
-  position: absolute; z-index: 11; box-sizing: border-box; margin: 0; padding: 0 2px;
+  position: absolute; z-index: 11; box-sizing: border-box; margin: 0 0 0 -2px; padding: 0 2px;
   border: 0; border-radius: 2px; outline: 2px solid var(--accent); background: #fff;
   field-sizing: content; resize: none; overflow: hidden; white-space: pre-wrap; box-shadow: 0 4px 16px rgb(0 0 0 / 0.15);
 }
 /* the style bar floats just above the edit box */
 .text-edit-bar {
-  position: absolute; z-index: 12; display: flex; gap: 2px; padding: 3px;
-  transform: translateY(calc(-100% - 6px));
+  position: absolute; z-index: 12; display: flex; flex-wrap: wrap; align-items: center; gap: 2px; padding: 3px;
+  width: max-content; max-width: calc(100vw - 24px); box-sizing: border-box; cursor: default;
   background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
   box-shadow: 0 2px 8px rgb(0 0 0 / 0.12); font: 14px/1 system-ui, sans-serif; color: var(--text);
 }
@@ -388,8 +388,18 @@ button, input { font: inherit; color: inherit; }
   min-width: 28px; height: 28px; padding: 0 6px; border: 0; border-radius: 4px;
   background: transparent; color: inherit; font: inherit; cursor: pointer;
 }
-.text-edit-bar button:hover { background: var(--accent-soft); }
-.text-edit-bar button:focus-visible, .text-edit-bar input:focus-visible { outline: 2px solid var(--accent); }
+.text-edit-bar button:hover, .text-edit-bar button[aria-pressed="true"] { background: var(--accent-soft); }
+.text-edit-bar button:disabled { opacity: 0.35; cursor: default; background: none; }
+.text-edit-bar .i { width: 16px; height: 16px; display: block; }
+.text-edit-bar .move { cursor: move; touch-action: none; }
+.text-edit-bar select, .text-edit-bar input[type="number"] {
+  height: 28px; box-sizing: border-box; border: 1px solid var(--border); border-radius: 4px;
+  background: var(--surface-2); color: inherit; font: 13px/1 system-ui, sans-serif;
+}
+.text-edit-bar select { width: 118px; }
+.text-edit-bar input[type="number"] { width: 58px; padding: 0 4px; }
+.android .text-edit-bar button, .android .text-edit-bar select, .android .text-edit-bar input { height: 38px; min-width: 36px; }
+.text-edit-bar :is(button, input, select):focus-visible { outline: 2px solid var(--accent); }
 .text-edit-bar input[type="color"] {
   width: 28px; height: 28px; padding: 2px; border: 0; background: transparent; cursor: pointer;
 }
@@ -470,6 +480,24 @@ button, input { font: inherit; color: inherit; }
 .form-panel[hidden] { display: none; }
 .form-panel h2 { margin: 0; font-size: 16px; }
 .workspace.form-panel-open .viewer { right: 300px; }
+.replace-panel { z-index: 6; width: 340px; grid-template-rows: repeat(6, auto) minmax(80px, 1fr) auto; align-content: stretch; }
+.workspace.replacing .viewer { right: 340px; }
+.replace-head { display: flex; align-items: center; justify-content: space-between; }
+.replace-count { display: flex; align-items: center; gap: 8px; min-height: 20px; color: var(--muted); font-size: 13px; }
+.replace-list { margin: 0; padding: 0; list-style: none; overflow: auto; }
+.replace-list li { display: flex; align-items: start; gap: 8px; }
+.replace-list input, .replace-count input { margin: 6px 0 0; }
+.replace-count input { margin: 0; }
+.replace-list .replace-page { padding: 8px 0 2px; color: var(--muted); font-size: 12px; }
+.replace-hit {
+  flex: 1; min-width: 0; padding: 4px 6px; border: 0; border-radius: 4px; background: none; color: inherit;
+  font: inherit; font-size: 13px; text-align: left; overflow-wrap: anywhere; cursor: pointer;
+}
+.replace-hit:hover { background: var(--accent-soft); }
+.replace-hit:focus-visible { outline: 2px solid var(--accent); }
+.replace-hit del { color: light-dark(#b91c1c, #fca5a5); }
+.replace-hit ins { margin-left: 3px; color: light-dark(#15803d, #86efac); font-weight: 600; text-decoration: none; }
+.replace-hit ins:empty { display: none; }
 .form-prop { display: grid; gap: 4px; color: var(--muted); font-size: 13px; }
 .form-prop:has(input[type="checkbox"]) { grid-template-columns: auto 1fr; align-items: center; }
 .form-prop:has(input[type="checkbox"]) span { order: 2; color: var(--text); }
@@ -480,7 +508,9 @@ button, input { font: inherit; color: inherit; }
 .form-actions { display: flex; gap: 8px; justify-content: space-between; }
 @media (max-width: 760px) {
   .form-panel { top: auto; left: 0; width: auto; height: 45%; border-left: 0; border-top: 1px solid var(--border); }
-  .workspace.form-panel-open .viewer { right: 0; bottom: 45%; }
+  .workspace.form-panel-open .viewer, .workspace.replacing .viewer { right: 0; bottom: 45%; }
+  .replace-panel { grid-template-rows: none; align-content: start; }
+  .replace-list { overflow: visible; }
 }
 
 /* ---------- Android app: a phone layout (html.android is set by main.js inside the app) ---------- */

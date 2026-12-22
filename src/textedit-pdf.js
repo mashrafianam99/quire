@@ -11,12 +11,13 @@ import {
   PDFDocument, PDFOperator, beginText, cmyk, degrees, endText, grayscale, popGraphicsState, pushGraphicsState, rgb,
   rotateAndSkewTextRadiansAndTranslate, setFillingColor, setFontAndSize, toRadians,
 } from "pdf-lib";
-import { collectFont, describeFont, pageFonts, pickFonts, takeKeptFonts } from "./textedit-fonts.js";
+import { familyOf, fontIn } from "./fontnames.js";
+import { collectFont, pageFonts, pickFonts, takeKeptFonts } from "./textedit-fonts.js";
 import { STRETCH, apply, openPdf } from "./textedit-read.js";
 
-export { findParagraph } from "./textedit-read.js";
+export { findParagraph, newParagraph } from "./textedit-read.js";
 
-const { PDFPage, Rect } = mupdf;
+const { Matrix, PDFPage, Rect } = mupdf;
 const WRAP_SLACK = 0.1;          // a line may run this many font sizes past its column before it wraps
 const UNDERLINE_DROP = 0.12;      // an added underline sits this many font sizes below the baseline...
 const UNDERLINE_THICKNESS = 0.06; // ...and is this thick (close to common fonts' own underline metrics)
@@ -26,14 +27,15 @@ const point = ([x, y]) => ({ x, y });
 const DESCENT = 0.25; // a line's letters reach about this many font sizes below its baseline
 
 /**
- * How an edit that no longer fits is split with a new page (page space): the first `keep` new lines
+ * How an edit that no longer fits is split with a new page (page space; `baselines` are the new lines', below the
+ * first): the first `keep` new lines
  * stay; the block below is split at `split` (its part above moves down by `grownBy` on this page,
  * the rest goes to the new page; null when there's no block). Null when nothing has to move over.
  */
-function flowPlan({ layout, size }, count, grownBy) {
-  const { firstPage, leading, limit, below } = layout;
+function flowPlan({ size }, { firstPage, limit, below }, baselines, grownBy) {
+  const count = baselines.length;
   let keep = 0;
-  while (keep < count && firstPage[1] + keep * leading + size * DESCENT <= limit) keep++;
+  while (keep < count && firstPage[1] + baselines[keep] + size * DESCENT <= limit) keep++;
   if (keep < count) return { keep, split: below ? below.rect[1] : null }; // the block follows the paragraph over
   if (!below) return null;
   // the lowest gap above which everything still fits once moved down
@@ -86,33 +88,37 @@ export function wrapText(text, maxWidth, width) {
 
 // ---------- styles of the new text ----------
 
-const fontStem = (name) => name.split(/[-,]/)[0]; // "Carlito-Bold" -> "Carlito"
-
 /**
- * Give every run a concrete style. A run's bold/italic flags (from the editor) override its
- * style's: the paragraph's own style with those flags if it has one, else that font's bold/italic
- * sibling from the page, else a standard font with those flags (rawName null).
+ * Give every run a concrete style. A run's bold/italic flags, `family` and `size` (from the editor)
+ * override its style's: the paragraph's own style with those flags if it has one, else that font's bold/italic
+ * sibling from the page, else a standard font with those flags (rawName null). `grow` is how much larger
+ * than before the run's text is, and `chosen` marks a standard font that was asked for.
  */
 function resolveStyles(para, runs, fontNames) {
   const base = Math.max(0, para.styles.findIndex((s) => s.font.rawName === para.font.rawName));
-  const siblings = fontNames.map((n) => describeFont(n));
   const fontFor = (own, want) => {
+    if (want.family && want.family !== familyOf(own.font.name)) {
+      const font = fontIn(fontNames, want.family, want) ?? { ...(fontIn(fontNames, want.family, { bold: false, italic: false }) ?? own.font), ...want, rawName: null };
+      return { ...own, font, chosen: font.rawName === null, spacing: { pairs: new Map(), track: 0, space: null } };
+    }
     const fits = (f) => f.bold === want.bold && f.italic === want.italic;
     if (fits(own.font)) return own;
     const same = para.styles.find((s) => fits(s.font) && s.size === own.size && s.color.join() === own.color.join()
-      && fontStem(s.font.name) === fontStem(own.font.name));
+      && familyOf(s.font.name) === familyOf(own.font.name));
     if (same) return same;
-    const sibling = siblings.find((f) => fits(f) && fontStem(f.name) === fontStem(own.font.name));
+    const sibling = fontIn(fontNames, familyOf(own.font.name), want);
     return { ...own, font: sibling ?? { ...own.font, ...want, rawName: null }, spacing: { ...own.spacing, pairs: new Map() } }; // another font kerns otherwise
   };
   const made = new Map(); // one style object per look, so each font is embedded once
-  return runs.map(({ text, style = base, bold, italic, underline = false, color }) => {
+  return runs.map(({ text, style = base, bold, italic, underline = false, color, family, size }) => {
     const own = para.styles[style] ?? para.styles[base];
-    const want = { bold: bold ?? own.font.bold, italic: italic ?? own.font.italic };
-    const key = [style, want.bold, want.italic, underline, color?.join()].join("|");
+    const want = { bold: bold ?? own.font.bold, italic: italic ?? own.font.italic, family };
+    const key = [style, want.bold, want.italic, underline, color?.join(), family, size].join("|");
     if (!made.has(key)) {
       const styled = fontFor(own, want);
-      made.set(key, underline || color ? { ...styled, underline, color: color ?? styled.color } : styled);
+      const grow = size ? size / own.size : 1;
+      made.set(key, underline || color || grow !== 1
+        ? { ...styled, underline, color: color ?? styled.color, size: size ?? styled.size, rise: (styled.rise ?? 0) * grow, grow } : styled);
     }
     return { text, style: made.get(key) };
   });
@@ -238,6 +244,26 @@ function writeRun(run, advances, fontName, [x, y], angle) {
     PDFOperator.of("TJ", [`[${array}<${hex}>]`]), endText(), popGraphicsState()];
 }
 
+/**
+ * The paragraph's layout with another alignment, or moved by `move` ([x, y] in PDF user space). Text that's
+ * moved makes no room for itself: what's below stays, and it may be put on top of anything.
+ */
+function relaid({ layout, toUser }, align, move) {
+  let out = layout;
+  if (align !== layout.align) {
+    const columnLeft = layout.columnLeft ?? Math.min(layout.firstLeft, layout.bodyLeft);
+    // only a justified paragraph keeps the first line's indent of a left-aligned one, and the other way round
+    const indented = [align, layout.align].every((a) => a === "left" || a === "justify");
+    out = { ...out, align, columnLeft, ...(!indented && { firstLeft: columnLeft, bodyLeft: columnLeft, firstPage: [columnLeft, layout.firstPage[1]] }) };
+  }
+  if (move.some(Boolean)) {
+    const [a, b, c, d] = Matrix.invert(toUser);
+    const [x, y] = out.firstPage;
+    out = { ...out, below: null, spaceBelow: Infinity, firstPage: [x + move[0] * a + move[1] * c, y + move[0] * b + move[1] * d] };
+  }
+  return out;
+}
+
 // ---------- public: replace ----------
 
 // Remove text, image pixels, and drawings the rects fully cover.
@@ -280,8 +306,10 @@ function splitBlock(bytes, pageIndex, rect, deco) {
 
 /**
  * Replace the paragraph `para` (from findParagraph on the same bytes) with `content`: plain
- * text (written in the paragraph's main style), or runs [{text, style?, bold?, italic?}] where
- * `style` indexes para.styles and bold/italic override it. When it grows, what's below it in its column moves down by the added lines (`pushed`, in
+ * text (written in the paragraph's main style), or runs [{text, style?, bold?, italic?, underline?, color?,
+ * family?, size?}] where `style` indexes para.styles and the rest override it. `align` changes the alignment and
+ * `move` ([x, y] in PDF user space) puts the paragraph elsewhere on the page. No text at all deletes the
+ * paragraph; what's below stays where it is. When it grows, what's below it in its column moves down by the added lines (`pushed`, in
  * points); when it shrinks, it moves up by the removed lines (`pulled`), but never into
  * anything beside the paragraph. If growing would push content off the page, what no longer fits
  * (the last lines of the content below, or of the paragraph itself) continues on a new page inserted
@@ -292,7 +320,7 @@ function splitBlock(bytes, pageIndex, rect, deco) {
  *   fallbackChars: string[], overflows: boolean, overflowLines: number, pushed: number, pulled: number,
  *   newPage: number|null}>} newPage: the index of the page inserted for what no longer fit
  */
-export async function replaceParagraph(bytes, para, content, { allowOverflow = true } = {}) {
+export async function replaceParagraph(bytes, para, content, { allowOverflow = true, align = para.layout.align, move = [0, 0] } = {}) {
   // 1. remove only the old letters; resolve the new text's styles and copy their embedded fonts
   const pdf = openPdf(bytes);
   let removed, text, styleAt, styles, sources;
@@ -304,20 +332,22 @@ export async function replaceParagraph(bytes, para, content, { allowOverflow = t
     ({ text, styleAt } = flatten(runs));
     styles = [...new Set(styleAt)];
     sources = styles.map((s) => collectFont(pdf, page, fonts, s.font.rawName, piecesIn(text, styleAt, s)));
-    for (const r of para.removeRects) page.createAnnotation("Redact").setRect(r);
-    page.applyRedactions(false, PDFPage.REDACT_IMAGE_NONE, PDFPage.REDACT_LINE_ART_NONE,
-      PDFPage.REDACT_TEXT_REMOVE);
+    if (para.removeRects.length) {
+      for (const r of para.removeRects) page.createAnnotation("Redact").setRect(r);
+      page.applyRedactions(false, PDFPage.REDACT_IMAGE_NONE, PDFPage.REDACT_LINE_ART_NONE,
+        PDFPage.REDACT_TEXT_REMOVE);
+    }
     removed = pdf.saveToBuffer("garbage=compact").asUint8Array().slice();
   } finally {
     pdf.destroy();
   }
   if (!text.trim()) {
-    return { bytes: removed, lines: 0, usedOwnFont: false, fallbackChars: [], overflows: false, overflowLines: 0, pushed: 0, pulled: 0 };
+    return { bytes: removed, lines: 0, usedOwnFont: true, fallbackChars: [], overflows: false, overflowLines: 0, pushed: 0, pulled: 0, newPage: null };
   }
 
   // 2. wrap the new text into the paragraph's column, measuring each style in its own font
-  const { layout } = para;
-  const { firstPage, firstLeft, bodyLeft, right, leading, dir, spaceBelow, below, align, columnLeft } = layout;
+  const layout = relaid(para, align, move);
+  const { firstPage, firstLeft, bodyLeft, right, leading, dir, spaceBelow, below, columnLeft } = layout;
   const fromRight = align === "center" || align === "right"; // lines start where their width puts them
   const { source, keptLine } = unchangedParts(para, text, styleAt);
   const keptEnd = (start) => { const line = keptLine(start); return line && start + line.end - line.start; };
@@ -335,7 +365,15 @@ export async function replaceParagraph(bytes, para, content, { allowOverflow = t
     return { doc, fonts, glyphs, widthOf, room, lines: wrapRanges(text, (i) => room(i) + para.size * WRAP_SLACK, widthOf, keptEnd) };
   };
   let { doc, fonts, glyphs, lines, widthOf, room } = await layOut(removed);
-  const grownBy = (lines.length - para.lineCount) * leading;
+  // where line i's baseline is, below the first line's old one: as in the PDF, then at the paragraph's line
+  // spacing; a line whose text got larger or smaller takes more or less room
+  const { baselines } = layout;
+  const drop = (i) => baselines[i] ?? baselines.at(-1) + (i - baselines.length + 1) * leading;
+  const growth = lines.map(([start, end]) => Math.max(...(end > start ? styleAt.slice(start, end) : [styleAt[start] ?? styles[0]]).map((s) => s.grow ?? 1)));
+  const drops = [];
+  growth.forEach((g, i) => drops.push(i ? drops[i - 1] + (drop(i) - drop(i - 1)) * g : layout.ascent * (g - 1)));
+  const change = drops.at(-1) - baselines.at(-1) + para.size * DESCENT * (growth.at(-1) - 1);
+  const grownBy = Math.abs(change) < 0.01 ? 0 : change;
   const pushed = grownBy > 0 && below && below.bottom + grownBy <= below.limit ? grownBy : 0;
   // all or nothing: a part-way pull would leave an odd-sized gap
   const pulled = grownBy < 0 && below && below.rect[1] + grownBy >= below.ceiling ? -grownBy : 0;
@@ -345,13 +383,14 @@ export async function replaceParagraph(bytes, para, content, { allowOverflow = t
   // what doesn't fit continues on a new page after this one; a box around it can't be split, though
   // (only for real growth: something overlapping just below makes spaceBelow negative)
   const plan = !pushed && grownBy > 0 && grownBy > spaceBelow && upright && !below?.deco
-    ? flowPlan(para, lines.length, grownBy) : null;
-  const overflows = !pushed && !plan && grownBy > spaceBelow;
+    ? flowPlan(para, layout, drops, grownBy) : null;
+  const overflows = !pushed && !plan && grownBy > Math.max(0, spaceBelow);
   const overflowLines = overflows ? Math.ceil((grownBy - spaceBelow) / leading) : 0;
+  const wantedOwn = [...fonts].filter(([s]) => !s.chosen).map(([, f]) => f); // not a standard font the user picked
   const summary = {
     lines: lines.length,
-    usedOwnFont: [...fonts.values()].every((f) => f.usedOwn),
-    fallbackChars: [...new Set([...fonts.values()].flatMap((f) => f.usedFallback))],
+    usedOwnFont: wantedOwn.every((f) => f.usedOwn),
+    fallbackChars: [...new Set(wantedOwn.flatMap((f) => f.usedFallback))],
     overflows, overflowLines, pushed: plan ? grownBy : pushed, pulled, newPage: plan ? para.pageIndex + 1 : null,
   };
   if (overflows && !allowOverflow) return { ...summary, bytes: null };
@@ -393,9 +432,9 @@ export async function replaceParagraph(bytes, para, content, { allowOverflow = t
       if (split > cut) await place(doc.getPage(para.pageIndex), block.block, [x0, cut, x1, split], moveBy(grownBy));
       // the rest starts at the new page's top, or under the paragraph's last lines, spaced as before
       const tailTop = Math.min(...below.items.map(([t]) => t).filter((t) => t >= split));
-      const lastBaseline = firstPage[1] + (lines.length - 1) * leading;
+      const lastBaseline = firstPage[1] + drops.at(-1);
       const startsAt = keep < lines.length
-        ? layout.contentTop + layout.ascent + (lines.length - 1 - keep) * leading + (tailTop + grownBy - lastBaseline)
+        ? layout.contentTop + layout.ascent + (drops.at(-1) - drops[keep]) + (tailTop + grownBy - lastBaseline)
         : layout.contentTop;
       await place(next, block.block, [x0, split, x1, floor], moveBy(startsAt - tailTop));
     }
@@ -412,15 +451,12 @@ export async function replaceParagraph(bytes, para, content, { allowOverflow = t
     if (!onPage.has(font)) onPage.set(font, page.node.newFontDictionary(font.name, font.ref));
     return onPage.get(font);
   };
-  // where line i's baseline is, below the first: as in the PDF, then at the paragraph's line spacing
-  const { baselines } = layout;
-  const drop = (i) => baselines[i] ?? baselines.at(-1) + (i - baselines.length + 1) * leading;
   const { angle, toUser } = para;
   lines.forEach(([start, end], i) => {
     const page = i < keep ? doc.getPage(para.pageIndex) : next;
     const [ox, oy] = i < keep ? firstPage : [firstPage[0], layout.contentTop + layout.ascent];
-    const down = i < keep ? drop(i) : drop(i) - drop(keep);
-    const kept = keptEnd(start) === end ? keptLine(start) : null; // stays exactly as it was
+    const down = i < keep ? drops[i] : drops[i] - drops[keep];
+    const kept = align === para.layout.align && keptEnd(start) === end ? keptLine(start) : null; // stays exactly as it was
     const spare = room(i) - widthOf(start, end);
     const shift = kept ? kept.left - firstLeft : fromRight ? columnLeft - firstLeft + (align === "center" ? spare / 2 : spare) : i === 0 ? 0 : bodyLeft - firstLeft;
     const at = (along, below) => apply(toUser, [ox + (shift + along) * dx + (down + below) * nx, oy + (shift + along) * dy + (down + below) * ny]);

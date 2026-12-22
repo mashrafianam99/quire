@@ -28,18 +28,20 @@ const ASSETS = new URL("pdfjs/", document.baseURI).href;
 
 export class CancelledError extends Error {}
 
-/** Start loading a PDF with the asset URLs pdf.js needs. */
-export function loadPdf(bytes) {
+/** Start loading a PDF with the asset URLs pdf.js needs; `options` are more of its own. */
+export function loadPdf(bytes, options = {}) {
   return pdfjsLib.getDocument({
     data: bytes.slice(), // pdf.js transfers (detaches) the buffer it is given
     cMapUrl: ASSETS + "cmaps/",
     standardFontDataUrl: ASSETS + "standard_fonts/",
     wasmUrl: ASSETS + "wasm/",
     iccUrl: ASSETS + "iccs/",
+    ...options,
   });
 }
 
 const MODE_SWITCH_TIMEOUT_MS = 5000;
+const EDGE_SAMPLES = 12;
 
 /** @param {HTMLElement} container absolutely positioned, with a `.pdfViewer` child */
 export function createViewer(container, { askPassword }) {
@@ -222,6 +224,22 @@ export function createViewer(container, { askPassword }) {
         width: `${(Math.abs(x1 - x0) / viewport.width) * 100}%`,
         height: `${(Math.abs(y1 - y0) / viewport.height) * 100}%`,
       });
+    },
+    /** The colour most of the edge of `rect` (PDF user space) has on screen, as CSS. */
+    backgroundOf(pageNumber, [x0, y0, x1, y1]) {
+      const { div, viewport } = viewer.getPageView(pageNumber - 1);
+      const canvas = div.querySelector("canvas");
+      const ctx = canvas?.getContext("2d");
+      if (!ctx) return "#fff";
+      const counts = new Map();
+      for (let i = 0; i <= EDGE_SAMPLES; i++) {
+        for (const y of [y0, y1]) {
+          const [px, py] = viewport.convertToViewportPoint(x0 + ((x1 - x0) * i) / EDGE_SAMPLES, y);
+          const [r, g, b, a] = ctx.getImageData((px * canvas.width) / viewport.width, (py * canvas.height) / viewport.height, 1, 1).data;
+          if (a) counts.set(`rgb(${r} ${g} ${b})`, (counts.get(`rgb(${r} ${g} ${b})`) ?? 0) + 1);
+        }
+      }
+      return [...counts].sort((a, b) => b[1] - a[1])[0]?.[0] ?? "#fff";
     },
     get scale() { return viewer.currentScale; },
   };
