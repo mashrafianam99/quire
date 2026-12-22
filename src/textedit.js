@@ -4,7 +4,8 @@
 // Enter (or clicking elsewhere) applies, Shift+Enter adds a line break, Ctrl+B / Ctrl+I / Ctrl+U toggle bold /
 // italic / underline, Esc cancels. The PDF work happens in textedit-pdf.js, reached through the `find` and
 // `commit` callbacks; the box hands back runs [{text, style, bold, italic, underline, color?, family?, size?}].
-import { familiesOf, familyOf, fontIn } from "./fontnames.js";
+import { showBangla } from "./bangla-font.js";
+import { BANGLA_FAMILY, BANGLA_LETTER, familiesOf, familyOf, fontIn } from "./fontnames.js";
 import { loadPageFaces } from "./pdffaces.js";
 import { createTextBar } from "./textedit-bar.js";
 
@@ -87,7 +88,7 @@ function spacingFor(para, index, fontFamily) {
     for (const c of run.text) {
       const advance = para.original.advances[at];
       at += c.length;
-      if (run.style !== index || advance == null || (c === " " && para.layout.align === "justify")) continue; // its spaces are stretched
+      if (run.style !== index || advance == null || BANGLA_LETTER.test(c) || (c === " " && para.layout.align === "justify")) continue; // its spaces are stretched
       extra += advance / size - widthOf(c);
       count++;
     }
@@ -109,13 +110,14 @@ function restyle(box, para, faces) {
     const font = isOwn ? own.font : fontIn(para.fonts, family ?? familyOf(own.font.name), { bold, italic });
     const loaded = font?.rawName ? faces(font.rawName) : [];
     const installed = font ? [familyOf(font.name)] : [];
-    const fontFamily = [...[...loaded, ...installed].map((n) => `"${n.replace(/["\\]/g, "")}"`), GENERIC[(font ?? own.font).family]].join(", ");
+    // (Bangla is always written in our own font, whatever the font around it)
+    const fontFamily = [...[BANGLA_FAMILY, ...loaded, ...installed].map((n) => `"${n.replace(/["\\]/g, "")}"`), GENERIC[(font ?? own.font).family]].join(", ");
     if (isOwn && !fitted.has(own)) fitted.set(own, spacingFor(para, para.styles.indexOf(own), fontFamily));
     Object.assign(el.style, {
       fontFamily,
       fontSynthesis: loaded.length ? "none" : "weight style",
       fontSize: "calc(var(--size) * var(--pt))",
-      letterSpacing: family ? "0" : `${fitted.get(own) ?? own.spacing.track}em`,
+      letterSpacing: family || BANGLA_LETTER.test(el.textContent) ? "0" : `${fitted.get(own) ?? own.spacing.track}em`,
     });
   }
 }
@@ -187,6 +189,7 @@ function placeCaret(box, offset) {
  *          onChange: () => void}} hooks find: the paragraph at a point (with the document's `bytes`), or an empty new one where there's none and `canAdd`
  */
 export function createTextEditor(viewer, container, { find, commit, onChange }) {
+  showBangla();
   let active = false;
   let editing = null; // {para, pageNumber, box, bar, align, move, original: the edit as opened, to spot "no change"}
 
@@ -262,8 +265,8 @@ export function createTextEditor(viewer, container, { find, commit, onChange }) 
     if (!apply || nothingTyped || key === original) return;
     // A second apply of the same too-long text means "place it anyway".
     const result = await commit(para, edit, { force: para.refusedKey === key });
-    if (result?.overflowLines && active && !editing) {
-      open({ ...para, refusedKey: key }, pageNumber, edit);
+    if ((result?.overflowLines || result?.retype) && active && !editing) {
+      open({ ...para, refusedKey: result.retype ? null : key }, pageNumber, edit);
     }
   }
 
@@ -367,7 +370,7 @@ export function createTextEditor(viewer, container, { find, commit, onChange }) 
 
   let picks = 0;
   async function pick(e) {
-    if (!active || e.button !== 0 || e.target.closest?.(".text-edit-box, .text-edit-bar")) return;
+    if (!active || e.button !== 0 || e.target.closest?.(".text-edit-box, .text-edit-bar, .picture-box")) return;
     const pageDiv = e.target.closest?.(".page");
     if (!pageDiv) return;
     e.preventDefault(); // no text selection while picking a paragraph

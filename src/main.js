@@ -5,6 +5,7 @@ import { askForSignature } from "./signature.js";
 import { printPdf } from "./print.js";
 import { createRedactor } from "./redact.js";
 import { createTextEditor } from "./textedit.js";
+import { createPictureEditor } from "./picture-ui.js";
 import { createReplacer, signature } from "./findreplace-ui.js";
 import { createDefiner } from "./define.js";
 import { createFormDesigner } from "./formdesign.js";
@@ -600,15 +601,38 @@ const applyRedaction = () => serial(async () => {
 
 // ---------- edit text ----------
 const loadTextEdit = () => import("./textedit-pdf.js"); // MuPDF is large; load only when used
+const loadPictures = () => import("./pdf-pictures.js");
+// a picture clicked in Edit text mode
+const pictureEditor = createPictureEditor(viewer, {
+  commit: (picture, { box, file, remove }) => serial(async () => {
+    const { tab, bytes } = picture;
+    if (tab !== active) return;
+    const [{ changePicture }, { pictureFromFile }] = await Promise.all([loadPictures(), import("./image-to-pdf.js")]);
+    const result = await changePicture(bytes, picture, { box, remove, image: file && await pictureFromFile(file) });
+    changeBytes(tab, bytes, result.bytes);
+    await activateNow(tab, { keepView: true });
+    textEditor.start(); // reopening the document ended the mode
+    if (result.picture) pictureEditor.open({ ...result.picture, tab, bytes: result.bytes });
+  }),
+});
+
 const textEditor = createTextEditor(viewer, $("#viewer"), {
   async find(pageIndex, point, { canAdd }) {
     let found = null;
+    const hadPicture = pictureEditor.isOpen;
+    await pictureEditor.finish(); // a click elsewhere lets go of a picture
+    pictureEditor.close(); // (applying a move picks it again)
     await serial(async () => {
       if (!active) return;
       const tab = active;
       const bytes = await viewer.currentBytes(tab.bytes);
       const { findParagraph, newParagraph } = await loadTextEdit();
-      const para = findParagraph(bytes, pageIndex, point) ?? (canAdd ? newParagraph(bytes, pageIndex, point) : null);
+      const text = findParagraph(bytes, pageIndex, point);
+      if (!text) {
+        const picture = await (await loadPictures()).findPicture(bytes, pageIndex, point);
+        if (picture && !picture.isBackground) { pictureEditor.open({ ...picture, tab, bytes }); return; }
+      }
+      const para = text ?? (canAdd && !hadPicture ? newParagraph(bytes, pageIndex, point) : null);
       if (!para) return;
       if (para.isPicture) toast("This page is a picture. To change the words in it, use Tools → Recognize text first; what you type here is added on top.");
       found = { ...para, tab, bytes }; // replace exactly what was read
@@ -617,8 +641,16 @@ const textEditor = createTextEditor(viewer, $("#viewer"), {
   },
   commit: (para, { runs, align, move }, { force }) => serial(async () => {
     if (para.tab !== active) return undefined; // the tab changed meanwhile; drop the edit
-    const result = await (await loadTextEdit()).replaceParagraph(para.bytes, para, runs,
-      { allowOverflow: force || para.isNew === true, align, move }); // new text goes exactly where it was put
+    const { replaceParagraph } = await loadTextEdit();
+    let result;
+    try {
+      result = await replaceParagraph(para.bytes, para, runs,
+        { allowOverflow: force || para.isNew === true, align, move }); // new text goes exactly where it was put
+    } catch (err) {
+      if (!err.unsupported) throw err;
+      toast(err.message);
+      return { retype: true };
+    }
     if (!result.bytes) {
       const n = result.overflowLines;
       toast(`This needs about ${n} more line${n === 1 ? "" : "s"} than there's room for, and it can't continue on a new page here (it's inside a box, or the page is turned). `
@@ -629,8 +661,16 @@ const textEditor = createTextEditor(viewer, $("#viewer"), {
     await activateNow(para.tab, { keepView: true });
     textEditor.start(); // reopening the document ended the mode; stay in it for the next paragraph
     const notes = [];
-    if (result.newPage !== null) notes.push(`It didn't all fit, so the rest continues on a new page ${result.newPage + 1}.`);
+    const { newPage, lastPage } = result;
+    const next = para.pageIndex + 2;
+    if (lastPage !== null && newPage !== null && newPage <= lastPage) {
+      notes.push(`It didn't all fit, so the rest continues on page ${next} and the pages after it.`);
+    } else if (lastPage !== null) {
+      notes.push(`It didn't all fit, so the text runs on into page ${next}${lastPage + 1 > next ? `, which moves the text on the pages up to ${lastPage + 1}` : ""}`
+        + `${newPage !== null ? `; the rest is on a new page ${newPage + 1}` : ""}.`);
+    } else if (newPage !== null) notes.push(`It didn't all fit, so the rest continues on a new page ${newPage + 1}.`);
     if (result.overflows) notes.push("The text may now overlap what's below it.");
+    if (result.changedBangla) notes.push("Bangla in the edited text is now in Noto Sans Bengali: PDFs don't keep what's needed to join its letters in their own font.");
     if (!result.usedOwnFont) notes.push("This document's font couldn't be reused, so a similar standard font was used.");
     else if (result.fallbackChars.length) {
       notes.push(`The document's font has no “${result.fallbackChars.join(" ")}”, so a similar font was used for ${result.fallbackChars.length === 1 ? "it" : "them"}.`);
@@ -641,6 +681,7 @@ const textEditor = createTextEditor(viewer, $("#viewer"), {
   onChange: () => {
     $("#edit-text").setAttribute("aria-pressed", String(textEditor.active));
     $("#text-bar").hidden = !textEditor.active;
+    if (!textEditor.active) pictureEditor.close();
     syncSelectButton();
   },
 });
@@ -737,7 +778,7 @@ function startTextEditing() {
   if (!active) return;
   setTool(Tool.SELECT);
   textEditor.start();
-  toast("Click text to change it, or an empty spot to add new text. Enter applies, Shift+Enter adds a line break, Esc cancels.");
+  toast("Click text or a picture to change it, or an empty spot to add new text. Enter applies, Shift+Enter adds a line break, Esc cancels.");
 }
 
 const printActive = () => serial(async () => {

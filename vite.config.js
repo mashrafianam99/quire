@@ -23,6 +23,6 @@ if (!existsSync("public/dictionary/a.json")) writeDictionary("public/dictionary"
 export default defineConfig({
   base: "./", // relative paths so the same build works inside the Tauri shell later
   build: { target: "esnext" },
-  // mupdf finds its .wasm via import.meta.url, which pre-bundling would break
-  optimizeDeps: { exclude: ["mupdf"] },
+  // these find their .wasm via import.meta.url, which pre-bundling would break
+  optimizeDeps: { exclude: ["mupdf", "harfbuzzjs"] },
 });

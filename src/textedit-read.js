@@ -2,7 +2,7 @@
 // findParagraph groups the clicked line with its neighbours and records the paragraph's styles, spacing,
 // alignment and geometry, and what lies below it.
 import * as mupdf from "mupdf";
-import { describeFont } from "./fontnames.js";
+import { BANGLA_LETTER, describeFont } from "./fontnames.js";
 import { pageFonts } from "./textedit-fonts.js";
 
 const { Matrix, Rect } = mupdf;
@@ -18,6 +18,8 @@ const SPACE_GAP = 0.25;          // a gap wider than this (in font sizes) betwee
 const DEFAULT_LEADING = 1.2;
 
 export const apply = ([a, b, c, d, e, f], [x, y]) => [x * a + y * c + e, x * b + y * d + f];
+// a vowel sign twice in a row isn't Bangla: some PDFs list the one drawn for both halves of a joined letter
+const isRepeatedSign = (c, last) => c === last && /[\u09be-\u09cc]/.test(c);
 const INVISIBLE_LETTER = /[\u200b\ufeff]/; // zero-width spaces (Google Docs writes them): nothing to keep, and no font has them
 const LIST_MARKER = /^\s*([•●▪◦‣■□–\-*]|\d{1,3}[.)]|[a-zA-Z][.)])\s/;
 
@@ -40,7 +42,7 @@ function readPage(page, text = page.toStructuredText("preserve-whitespace,preser
     onImageBlock(bbox) { images.push(bbox); },
     beginLine(bbox, wmode, dir) { line = { bbox, wmode, dir, chars: [] }; },
     onChar(c, origin, font, size, quad, color) {
-      if (INVISIBLE_LETTER.test(c)) return;
+      if (INVISIBLE_LETTER.test(c) || isRepeatedSign(c, line.chars.at(-1)?.c)) return;
       line.chars.push({ c, origin, size, quad, color,
         font: describeFont(font.getName(), font.isBold(), font.isItalic(), font.isMono()) });
     },
@@ -49,10 +51,19 @@ function readPage(page, text = page.toStructuredText("preserve-whitespace,preser
   return { lines: mergeBaselines(raw), images };
 }
 
-/** The page-space bounds of everything drawn (fills and strokes), cut to where it shows through its clips. */
+/** Whether a drawing reaches from one side of the page to the other, as page backgrounds do. */
+export const edgeToEdge = ([x0, , x1], [px0, , px1]) => x0 <= px0 + 1 && x1 >= px1 - 1;
+
+const isWhite = (color) => (color.length === 4 ? color.every((v) => v < 0.01) : color.every((v) => v > 0.99));
+
+/**
+ * The page-space bounds of everything drawn (fills and strokes), cut to where it shows through its clips. White from
+ * edge to edge is left out: it's the paper, which moved text brings a slice of.
+ */
 function readDrawings(page) {
   const drawings = [];
-  const clips = [page.getBounds()];
+  const bounds = page.getBounds();
+  const clips = [bounds];
   const cut = ([a, b, c, d]) => {
     const [x0, y0, x1, y1] = clips.at(-1);
     const r = [Math.max(a, x0), Math.max(b, y0), Math.min(c, x1), Math.min(d, y1)];
@@ -61,7 +72,10 @@ function readDrawings(page) {
   const add = (r) => { const shown = cut(r); if (shown) drawings.push(shown); };
   const pushClip = (r) => clips.push(r ? (cut(r) ?? [0, 0, 0, 0]) : clips.at(-1));
   const device = new mupdf.Device({
-    fillPath(path, evenOdd, ctm, cs, color, alpha) { if (alpha > 0.1) add(path.getBounds(null, ctm)); },
+    fillPath(path, evenOdd, ctm, cs, color, alpha) {
+      const r = path.getBounds(null, ctm);
+      if (alpha > 0.1 && !(isWhite(color) && edgeToEdge(r, bounds))) add(r);
+    },
     strokePath(path, stroke, ctm, cs, color, alpha) { if (alpha > 0.1) add(path.getBounds(stroke, ctm)); },
     clipPath(path, evenOdd, ctm) { pushClip(path.getBounds(null, ctm)); },
     clipStrokePath(path, stroke, ctm) { pushClip(path.getBounds(stroke, ctm)); },
@@ -117,7 +131,42 @@ function dominantStyle(chars) {
   return chars.find((ch) => styleKey(ch) === best) ?? chars[0];
 }
 
-function finishLine(l) {
+const SIGN_BEFORE = /[\u09bf\u09c7\u09c8]/; // drawn left of its letter, typed after it
+const CONSONANT = /[\u0995-\u09b9\u09ce\u09dc-\u09df\u09f0\u09f1]/;
+const SHAPE_REACH = 0.1;    // font sizes; a letter goes when a box touches it at all
+const NARROW_SIGN = 0.4;    // such a sign is narrower than this (font sizes)...
+const NARROWER_THAN = 0.7;  // ...and than this much of the letter it goes with
+
+/**
+ * Some PDFs list Bangla in the order it's drawn, with a sign like ি before its letter. Then the sign has the narrow
+ * width of its own shape; in typed order it has the letter's, or none. Only the letters change places here.
+ * shortcut: a র্ drawn above the letters after it can't be told apart, so it stays where the PDF lists it
+ */
+function inTypedOrder(chars) {
+  const widthOf = (ch) => ch.quad[2] - ch.quad[0];
+  const letters = chars.map((ch) => ch.c);
+  for (let i = 0; i + 1 < chars.length; i++) {
+    const next = chars[i + 1];
+    const width = widthOf(chars[i]);
+    if (!SIGN_BEFORE.test(letters[i]) || !CONSONANT.test(letters[i + 1])) continue;
+    if (i && chars[i].quad[0] < chars[i - 1].quad[0]) continue; // it was put left of the letter listed before it
+    if (width <= 0.01 * next.size || width > NARROW_SIGN * next.size || width > NARROWER_THAN * widthOf(next)) continue;
+    let last = i + 1; // the joined letters it stands before
+    while (letters[last + 1] === "\u09cd" && CONSONANT.test(letters[last + 2] ?? "")) last += 2;
+    letters.splice(i, last - i + 1, ...letters.slice(i + 1, last + 1), letters[i]);
+    i = last;
+  }
+  return chars.map((ch, i) => (ch.c === letters[i] ? ch : { ...ch, c: letters[i] }));
+}
+
+/**
+ * Whether a Bangla letter was listed without a width. A joined letter can be drawn as several shapes with only the
+ * first one's text and width listed, so another shape may follow right after it.
+ */
+const hidesShape = (ch) => BANGLA_LETTER.test(ch.c) && Math.abs(ch.quad[2] - ch.quad[0]) + Math.abs(ch.quad[3] - ch.quad[1]) < 0.01 * ch.size;
+
+function finishLine(read) {
+  const l = { ...read, chars: inTypedOrder(read.chars) };
   const styled = dominantStyle(l.chars);
   const start = l.chars.findIndex((ch) => ch.c.trim());
   const end = l.chars.findIndex((ch, i) => i > start && !ch.c.trim());
@@ -153,7 +202,8 @@ function mergeBaselines(lines) {
       && gap > -prev.size && gap < prev.size * JOIN_GAP) {
       const last = prev.chars.at(-1);
       const [, y0, x0, , , y1] = last.quad; // the gap becomes a space as wide as it is
-      const space = gap > prev.size * SPACE_GAP && !/\s$/.test(prev.text)
+      const isShape = hidesShape(last) && gap < prev.size; // the gap is filled by the rest of a joined letter
+      const space = gap > prev.size * SPACE_GAP && !/\s$/.test(prev.text) && !isShape
         ? [{ ...last, c: " ", origin: [x0, last.origin[1]], quad: [x0, y0, x0 + gap, y0, x0, y1, x0 + gap, y1] }] : [];
       out[out.length - 1] = {
         ...prev,
@@ -363,6 +413,8 @@ function joinLines(para) {
     units.push(...own.slice(lead, lead + piece.length));
   });
   const original = { lines, advances: units.map((u) => u.advance),
+    boxes: units.map(({ ch: { quad: q, origin }, advance }, i) => (advance === null && text[i] === " " ? null // a space for a line's end
+      : [Math.min(q[0], q[4]), Math.min(q[1], q[3]), Math.max(q[2], q[6]), Math.max(q[5], q[7]), origin[1]])), // page space, and the baseline
     // the rest of a ligature: a letter without a width of its own
     joined: units.map(({ ch }) => Boolean(ch.c.trim()) && ch.quad[2] - ch.quad[0] === 0 && ch.quad[3] - ch.quad[1] === 0) };
   return { text, starts, original, ...styleRuns(text, units.map((u) => u.ch)) };
@@ -450,7 +502,7 @@ function spacingOf(key, lines, para, align) {
 }
 
 /** Line spacing for a one-line paragraph: the smallest normal gap to a same-size line nearby. */
-function nearbyLeading(lines, line) {
+export function nearbyLeading(lines, line) {
   const gaps = lines
     .filter((l) => l !== line && l.horizontal && Math.abs(l.size - line.size) <= line.size * SAME_SIZE)
     .map((l) => Math.abs(l.baseline - line.baseline))
@@ -469,9 +521,34 @@ function spaceBelow(lines, para, pageBounds) {
 const FOOTER_BAND = 0.12; // a running footer sits in the bottom 12% of the page...
 const FOOTER_GAP = 2;     // ...with at least 2 of its line heights of space above it
 
+/** The lines and pictures of the two pages before and after page `index`. */
+export function neighbours(pdf, index) {
+  const pages = [index - 2, index - 1, index + 1, index + 2].filter((i) => i >= 0 && i < pdf.countPages())
+    .map((i) => readPage(pdf.loadPage(i)));
+  return { lines: pages.flatMap((p) => p.lines), images: pages.flatMap((p) => p.images) };
+}
+
+const NEAR = 2; // pt
+const unnumbered = (line) => line.text.replace(/\d+/g, "#").trim();
+
+/** Whether a line repeats at the same height on a neighbouring page, but for its numbers, as headers and footers do. */
+export function isRunning(line, nearby) {
+  const text = unnumbered(line);
+  return /^#$|\p{L}{3}/u.test(text) && nearby.lines.some((o) => Math.abs(o.baseline - line.baseline) < NEAR && unnumbered(o) === text);
+}
+
 /** Top of the page's running footer (page number, "Prepared by …"), or null when it has none. */
-function footerTop(lines, [, py0, , py1]) {
+export function footerTop(lines, [, py0, , py1], nearby) {
   const bandTop = py1 - (py1 - py0) * FOOTER_BAND;
+  if (nearby) { // the lowest lines, if the pages around have them too
+    const upwards = lines.filter((l) => l.text.trim() && l.bbox[1] > bandTop).sort((a, b) => b.baseline - a.baseline);
+    const count = upwards.findIndex((l) => !isRunning(l, nearby));
+    const running = count === -1 ? upwards : upwards.slice(0, count);
+    if (running.length) { // with what's beside them
+      const highest = Math.min(...running.map((l) => l.bbox[1]));
+      return Math.min(...lines.filter((l) => (l.bbox[1] + l.bbox[3]) / 2 >= highest).map((l) => l.bbox[1]));
+    }
+  }
   const [lowest, ...rest] = [...lines].sort((a, b) => b.bbox[3] - a.bbox[3]);
   if (!lowest) return null;
   let top = lowest.bbox[1];
@@ -490,10 +567,9 @@ function footerTop(lines, [, py0, , py1]) {
  * running footer (or the page's bottom), as wide as the gap to any column beside it. Null when
  * nothing is below. `bottom` is the lowest text or image in it; `limit` is how low it may go.
  */
-function blockBelow(lines, images, drawings, para, bounds, withDecorations = true) {
+function blockBelow(lines, images, drawings, para, bounds, footer, withDecorations = true) {
   const [px0, py0, px1, py1] = bounds;
   const top = para.at(-1).bbox[3];
-  const footer = footerTop(lines, bounds);
   const floor = footer !== null && footer > top ? footer : py1;
   const colLeft = Math.min(...para.map((l) => l.bbox[0]));
   const colRight = Math.max(...para.map((l) => l.bbox[2]));
@@ -542,37 +618,58 @@ function blockBelow(lines, images, drawings, para, bounds, withDecorations = tru
   const plain = deco && drawings.every(([a, b, c, d]) => !(a < sx1 && c > sx0 && b < cut && d > cut - STRETCH)
     || (b < cut - STRETCH - SLICE_MARGIN && d > cut + SLICE_MARGIN));
   // not plain: the decoration isn't used, so neither is the cut it moved (the block is as without it)
-  if (deco && !plain) return blockBelow(lines, images, drawings, para, bounds, false);
+  if (deco && !plain) return blockBelow(lines, images, drawings, para, bounds, footer, false);
   // how high the block may rise when the paragraph shrinks: not into anything above the cut
   // that isn't the paragraph (a figure or a column beside it)
   const above = [...lines.filter((l) => !para.includes(l)).map((l) => l.bbox), ...images]
     .filter(([a, b, c]) => b < cut && a < x1 && c > x0);
+  const lowest = Math.max(...content.map((b) => b[3]));
   return {
     rect: [x0, cut, x1, floor],
-    bottom: Math.max(...content.map((b) => b[3])),
-    limit: floor === py1 ? py1 : floor - para.at(-1).size, // keep a line's space above the footer
+    bottom: lowest,
+    limit: floor === py1 ? lowestText(lowest, contentTop(lines, images, bounds), bounds) : floor - para.at(-1).size, // keep a line's space above the footer
     ceiling: Math.max(py0, ...above.map((b) => b[3])),
     deco: deco?.rect ?? null, // page space; its part above the cut is redrawn, a slice of it stretched
-    // what's in the block, [top, bottom] each, so it can be split between two pages at a gap
-    items: [...content, ...under.map((l) => l.bbox).filter(([a, , c]) => a < x1 && c > x0),
-      ...drawings.filter(([a, b, c, d]) => b >= cut && d <= floor && a < x1 && c > x0)]
-      .filter(([, b]) => b >= cut).map(([, b, , d]) => [b, d]),
+    items: blockItems(under.filter(({ bbox: [a, b, c] }) => b >= cut && a < x1 && c > x0),
+      [...content, ...drawings.filter(([a, b, c, d]) => d <= floor && a < x1 && c > x0)].filter(([, b]) => b >= cut)),
   };
 }
 
+const HEADING_SIZE = 1.1;
+
+/**
+ * What's in a block, [top, bottom, isHeading] each, so it can be split between two pages at a gap. A heading (a line
+ * larger or bolder than the one after it) stays with what follows it.
+ */
+export function blockItems(lines, boxes) {
+  const shown = lines.filter((l) => l.text.trim()).sort((a, b) => a.baseline - b.baseline);
+  const isHeading = (l, next) => Boolean(next) && !/[.,;]\s*$/.test(l.text)
+    && (l.size > next.size * HEADING_SIZE || (l.font.bold && !next.font.bold));
+  return [...lines.filter((l) => !shown.includes(l)).map((l) => [l.bbox[1], l.bbox[3], false]),
+    ...shown.map((l, i) => [l.bbox[1], l.bbox[3], isHeading(l, shown.slice(i + 1).find((n) => n.bbox[1] >= l.baseline))]),
+    ...boxes.map((b) => [b[1], b[3], false])];
+}
+
+const MAX_MARGIN = 72;
+
+/** How low text may go on a page without a footer: its own lowest text, or as far from the edge as its first line. */
+export const lowestText = (lowest, firstTop, [, py0, , py1]) => Math.max(lowest, py1 - Math.min(MAX_MARGIN, Math.max(0, firstTop - py0)));
+
 /** Where the page's content starts: the top of its highest text or picture (page space). */
-function contentTop(lines, images, [, py0]) {
-  const tops = [...lines.map((l) => l.bbox[1]), ...images.map((b) => b[1])];
+export function contentTop(lines, images, [, py0]) {
+  const tops = [...lines.map((l) => l.bbox[1]), ...images.map((b) => b[1]).filter((t) => t > py0 + 5)]; // not artwork at the edge
   return tops.length ? Math.min(...tops) : py0;
 }
 
 // ---------- public: find ----------
 
 /** Everything read from a page that finding its paragraphs needs. */
-function readAll(page) {
+export function readAll(page) {
   let fonts = [];
   try { fonts = [...new Set(pageFonts(page).map((f) => f.name))]; } catch { /* malformed resources: standard fonts */ }
-  return { ...readPage(page), bounds: page.getBounds(), drawings: readDrawings(page), toUser: Matrix.invert(page.getTransform()), fonts };
+  const { lines, images } = readPage(page);
+  const fields = page.getWidgets().map((w) => w.getBounds()); // they move and take room like pictures do
+  return { lines, images: [...images, ...fields], pictures: images.length, bounds: page.getBounds(), drawings: readDrawings(page), toUser: Matrix.invert(page.getTransform()), fonts };
 }
 
 const inside = ([x0, y0, x1, y1], [x, y]) => x >= x0 && x <= x1 && y >= y0 && y <= y1;
@@ -591,7 +688,7 @@ export function findParagraph(bytes, pageIndex, point) {
     const clicked = read.lines.find((l) => inside(l.bbox, p));
     if (!clicked) return null;
     if (clicked.wmode !== 0) throw new Error("Vertical text can't be edited yet.");
-    return describeParagraph(read, pageIndex, clicked, p);
+    return describeParagraph({ ...read, nearby: neighbours(pdf, pageIndex) }, pageIndex, clicked, p);
   } finally {
     pdf.destroy();
   }
@@ -599,14 +696,18 @@ export function findParagraph(bytes, pageIndex, point) {
 
 /**
  * Boxes that remove a line's letters. A letter goes when a box touches it at all, so each is a thin strip through
- * the middle of letters of one height: neighbouring lines stay, even where they overlap this one.
+ * the middle of letters of one height: neighbouring lines stay, even where they overlap this one. A strip reaches to
+ * the next one: what's drawn between a line's letters is part of them (see hidesShape).
  */
 function removalRects({ chars, dir }) {
   const across = Math.abs(dir[1]) > Math.abs(dir[0]) ? 0 : 1; // the line runs down the page: its neighbours are left and right
   const rects = [];
-  for (const { quad: q } of chars) {
+  for (const ch of chars) {
+    const { quad: q } = ch;
     const box = [Math.min(q[0], q[2], q[4], q[6]), Math.min(q[1], q[3], q[5], q[7]), Math.max(q[0], q[2], q[4], q[6]), Math.max(q[1], q[3], q[5], q[7])];
+    if (hidesShape(ch)) box[3 - across] += ch.size * SHAPE_REACH;
     const last = rects.at(-1);
+    if (last && dir[1 - across] > 0) last[3 - across] = Math.max(last[3 - across], box[1 - across]);
     if (last && Math.abs(last[across] - box[across]) < 0.1 && Math.abs(last[across + 2] - box[across + 2]) < 0.1) {
       last[1 - across] = Math.min(last[1 - across], box[1 - across]);
       last[3 - across] = Math.max(last[3 - across], box[3 - across]);
@@ -621,7 +722,7 @@ function removalRects({ chars, dir }) {
 }
 
 /** The paragraph the line `clicked` belongs to, with everything replaceParagraph needs; `p` is the click (page space). */
-function describeParagraph({ lines, images, bounds, drawings, toUser, fonts }, pageIndex, clicked, p) {
+function describeParagraph({ lines, images, bounds, drawings, toUser, fonts, nearby }, pageIndex, clicked, p) {
   const para = collectParagraph(lines, clicked, bounds, drawings);
   const { text, starts, original, runs, styles } = joinLines(para);
   const [dx, dy] = clicked.dir;
@@ -644,8 +745,9 @@ function describeParagraph({ lines, images, bounds, drawings, toUser, fonts }, p
   const bottom = Math.max(...para.map((l) => l.bbox[3]));
   const editRight = Number.isFinite(right) ? right : Math.max(...para.map((l) => l.bbox[2]));
   const [ux, uy] = [toUser[0] * dx + toUser[2] * dy, toUser[1] * dx + toUser[3] * dy];
-  const below = first.horizontal ? blockBelow(lines, images, drawings, para, bounds) : null;
-  const footer = footerTop(lines, bounds);
+  const footer = footerTop(lines, bounds, nearby);
+  const below = first.horizontal ? blockBelow(lines, images, drawings, para, bounds, footer) : null;
+  const limit = below?.limit ?? (footer !== null && footer > bottom ? footer - first.size : lowestText(bottom, contentTop(lines, images, bounds), bounds));
 
   return {
     pageIndex,
@@ -660,12 +762,15 @@ function describeParagraph({ lines, images, bounds, drawings, toUser, fonts }, p
       firstLeft: first.left, bodyLeft, right, leading, dir: clicked.dir,
       baselines: first.horizontal ? para.map((l) => l.baseline - first.baseline) : [0], // each line's, below the first
       align, columnLeft: column?.[0], // "left", "center", "right" or "justify"; where a centred or right column starts
-      spaceBelow: spaceBelow(lines, para, bounds),
+      spaceBelow: below ? spaceBelow(lines, para, bounds) : Math.min(spaceBelow(lines, para, bounds), limit - bottom),
       below,
       // for flowing onto a new page: how low text may go, where a page's content starts, and how
       // far the first baseline sits below the paragraph's top
-      limit: below?.limit ?? (footer !== null && footer > bottom ? footer - first.size : bounds[3]),
+      limit,
       contentTop: contentTop(lines, images, bounds),
+      // nothing beside it on the page, so what doesn't fit can run on into the next page
+      alone: below ? below.rect[0] <= bounds[0] && below.rect[2] >= bounds[2]
+        : !lines.some((l) => l.text.trim() && !para.includes(l) && l.bbox[1] < bottom && l.bbox[3] > top && (l.bbox[2] < editLeft || l.bbox[0] > first.right)),
       ascent: first.chars[0].origin[1] - first.bbox[1],
     },
     toUser,
@@ -694,7 +799,7 @@ export function newParagraph(bytes, pageIndex, point) {
   try {
     const page = pdf.loadPage(pageIndex);
     const [x, y] = apply(page.getTransform(), point);
-    const { lines, images, bounds, toUser, fonts } = readAll(page);
+    const { lines, images, pictures, bounds, toUser, fonts } = readAll(page);
     const shown = lines.filter((l) => l.horizontal && l.text.trim());
     const away = ({ bbox: [x0, y0, x1, y1] }) => Math.hypot(Math.max(x0 - x, 0, x - x1), Math.max(y0 - y, 0, y - y1));
     const model = shown.length ? shown.reduce((a, b) => (away(b) < away(a) ? b : a)) : null;
@@ -707,7 +812,7 @@ export function newParagraph(bytes, pageIndex, point) {
     const nextTop = Math.min(bounds[3], ...shown.filter((l) => l.bbox[1] > y && l.bbox[0] < right && l.bbox[2] > x).map((l) => l.bbox[1]));
     const [ux, uy] = [toUser[0], toUser[1]];
     return {
-      pageIndex, text: "", caret: 0, fonts, isNew: true, isPicture: !shown.length && images.length > 0,
+      pageIndex, text: "", caret: 0, fonts, isNew: true, isPicture: !shown.length && pictures > 0,
       lineCount: 1,
       rect: Rect.transform([x, top, right, bottom], toUser),
       removeRects: [],
@@ -719,7 +824,7 @@ export function newParagraph(bytes, pageIndex, point) {
       },
       toUser, angle: (Math.atan2(uy, ux) * 180) / Math.PI,
       size, color, font,
-      runs: [], original: { lines: [], advances: [], joined: [] },
+      runs: [], original: { lines: [], advances: [], joined: [], boxes: [] },
       styles: [{ font, size, color, rise: 0, spacing: { pairs: new Map(), track: 0, space: null } }],
     };
   } finally {

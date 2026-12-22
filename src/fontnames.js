@@ -20,6 +20,10 @@ export function describeFont(rawName, bold = false, italic = false, mono = false
 /** The family a font belongs to: "Carlito-Bold" -> "Carlito", "TimesNewRomanPS-BoldMT" -> "TimesNewRoman". */
 export const familyOf = (name) => name.replace(/[-,].*$/, "").replace(/(PSMT|PS|MT)$/, "");
 
+/** What Bangla is written with, whatever the font around it (bangla.js). */
+export const BANGLA_FAMILY = "NotoSansBengali";
+export const BANGLA_LETTER = /[\u0980-\u09ff]/;
+
 /** Families every PDF reader has, offered beside the document's own. */
 export const STANDARD_FAMILIES = ["Helvetica", "Times", "Courier"];
 

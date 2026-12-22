@@ -2,6 +2,7 @@
 // a line's end; a replacement is written the way an edit by hand is (textedit-pdf.js).
 import { findParagraph, replaceParagraph } from "./textedit-pdf.js";
 import { allParagraphs, openPdf } from "./textedit-read.js";
+import { addStandIns, takePlaces } from "./textedit-annots.js";
 import * as mupdf from "mupdf";
 
 const escape = (s) => s.replace(/[\\^$.*+?()[\]{}|/]/g, "\\$&");
@@ -60,13 +61,14 @@ function onePage(pdf, pageIndex) {
   const single = new mupdf.PDFDocument();
   try {
     single.graftPage(0, pdf, pageIndex);
+    addStandIns(single, 0, pdf.findPage(pageIndex));
     return single.saveToBuffer("garbage=compact").asUint8Array().slice();
   } finally {
     single.destroy();
   }
 }
 
-/** Put an edited page back: only what it draws changes, so its links, form fields and notes stay. */
+/** Put an edited page back: only what it draws and the places of its links, fields and notes change. */
 function putBack(pdf, pageIndex, edited) {
   const from = openPdf(edited);
   try {
@@ -75,6 +77,8 @@ function putBack(pdf, pageIndex, edited) {
     page.put("Resources", map.graftObject(source.getInheritable("Resources")));
     page.put("Contents", map.graftObject(source.get("Contents")));
     for (let n = 1; n < from.countPages(); n++) map.graftPage(pageIndex + n, from, n); // text that didn't fit
+    const pages = Array.from({ length: from.countPages() }, (_, n) => ({ page: pdf.findPage(pageIndex + n), edited: from.findPage(n) }));
+    takePlaces(pdf, map, pages);
   } finally {
     from.destroy();
   }

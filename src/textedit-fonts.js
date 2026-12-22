@@ -6,6 +6,7 @@
 import * as mupdf from "mupdf";
 import { PDFDict, PDFHexString, PDFName, StandardFonts } from "pdf-lib";
 import fontkit from "@pdf-lib/fontkit";
+import { BANGLA_LETTER } from "./fontnames.js";
 
 // ---------- the page's fonts ----------
 
@@ -286,9 +287,28 @@ const LONGEST_LIGATURE = 3; // "ffi"
 
 /**
  * Fonts to write `pieces` of text in `style` with, in the pdf-lib document `doc`; `kept` is from
- * takeKeptFonts. `glyphs(piece)` splits a piece into [{text, font}], one per glyph.
+ * takeKeptFonts; `withBangla`: whether the text these pieces are from has any. `glyphs(piece)` splits a piece into [{text, font, drawn?}], one per glyph.
  */
-export async function pickFonts(doc, kept, { own, file }, style, pieces) {
+export async function pickFonts(doc, kept, sources, style, pieces, withBangla) {
+  if (!withBangla) return pickLetterFonts(doc, kept, sources, style, pieces);
+  const { BANGLA, banglaFonts } = await import("./bangla.js");
+  const parts = (piece) => { // Bangla words and what's between them
+    const out = [];
+    let from = 0;
+    for (const { 0: word, index } of piece.matchAll(BANGLA)) {
+      if (index > from) out.push({ text: piece.slice(from, index) });
+      out.push({ text: word, isBangla: true });
+      from = index + word.length;
+    }
+    return from < piece.length ? [...out, { text: piece.slice(from) }] : out;
+  };
+  const all = pieces.flatMap(parts);
+  const syllables = await banglaFonts(doc, all.filter((p) => p.isBangla).map((p) => p.text), style.bold);
+  const others = await pickLetterFonts(doc, kept, sources, style, all.filter((p) => !p.isBangla).map((p) => p.text));
+  return { ...others, glyphs: (piece) => parts(piece).flatMap(({ text, isBangla }) => (isBangla ? syllables(text) : others.glyphs(text))) };
+}
+
+async function pickLetterFonts(doc, kept, { own, file }, style, pieces) {
   const codedFor = new Map(); // letter or ligature -> font
   for (const { key, letters } of own) {
     if (!kept.has(key)) continue;
@@ -320,7 +340,11 @@ export async function pickFonts(doc, kept, { own, file }, style, pieces) {
   const fallback = missing.length ? await doc.embedFont(standardFont(style)) : null;
   const fallbackSet = new Set(fallback?.getCharacterSet() ?? []);
   const unsupported = missing.filter((c) => !fallbackSet.has(c.codePointAt(0)));
-  if (unsupported.length) throw new Error(`These characters can't be typed here yet: ${unsupported.join("")}`);
+  if (unsupported.length) {
+    throw Object.assign(new Error(unsupported.includes("\ufffd")
+      ? "This PDF doesn't say which letter stands where you see \ufffd. Type the right letter over it first."
+      : `These characters can't be typed here yet: ${unsupported.join("")}`), { unsupported });
+  }
   const inked = letters.filter((c) => c.trim());
   return {
     glyphs: (piece) => split(piece).map((text) => ({ text, font: fromOwn(text) ?? fallback })),

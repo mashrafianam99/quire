@@ -290,7 +290,7 @@ test("replacing keeps the page's links, pictures and other pages, and doesn't co
     const p = doc.addPage([600, 800]);
     for (let i = 0; i < 8; i++) p.drawText(`Item ${i} of the old list`, { x: 72, y: 700 - i * 40, size: 12, font: big });
     p.drawImage(png, { x: 400, y: 100, width: 100, height: 100 });
-    p.node.addAnnot(doc.context.register(doc.context.obj({ Type: "Annot", Subtype: "Link", Rect: [72, 695, 200, 712], Border: [0, 0, 0], A: { S: "URI", URI: PDFString.of("https://example.org/") } })));
+    p.node.addAnnot(doc.context.register(doc.context.obj({ Type: "Annot", Subtype: "Link", Rect: [72, 57, 95, 70], Border: [0, 0, 0], A: { S: "URI", URI: PDFString.of("https://example.org/") } })));
     p.drawText("End", { x: 72, y: 60, size: 12, font });
   }
   const bytes = await doc.save();

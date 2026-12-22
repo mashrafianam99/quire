@@ -2,6 +2,7 @@
 // a browser can use, but may map a letter to a ligature that starts with it ("t" drawn as "ti"). The page's
 // drawing says which glyph is which letter, so each font gets a letter map made from that.
 import { withLetterMap } from "./fontmap.js";
+import { BANGLA_LETTER } from "./fontnames.js";
 import { pdfjsLib } from "./pdfjs-global.js";
 import { loadPdf } from "./viewer.js";
 
@@ -20,7 +21,8 @@ function lettersDrawn({ fnArray, argsArray }) {
       if (!fonts.has(font)) fonts.set(font, new Map());
       const letters = fonts.get(font);
       for (const glyph of argsArray[i][0]) {
-        if (glyph?.isInFont !== false && glyph?.fontChar && [...(glyph.unicode ?? "")].length === 1) letters.set(glyph.unicode.codePointAt(0), glyph.fontChar.codePointAt(0));
+        if (glyph?.isInFont !== false && glyph?.fontChar && [...(glyph.unicode ?? "")].length === 1
+          && !BANGLA_LETTER.test(glyph.unicode)) letters.set(glyph.unicode.codePointAt(0), glyph.fontChar.codePointAt(0));
       }
     }
   });
