@@ -198,7 +198,7 @@ export function createTextEditor(viewer, container, { find, commit, onChange }) 
     box.setAttribute("aria-multiline", "true");
     box.setAttribute("aria-label", "Edit this paragraph. Enter applies, Shift+Enter adds a line break, "
       + "Control+B, Control+I and Control+U toggle bold, italic and underline, Escape cancels.");
-    Object.assign(box.style, { fontFamily: fontCss(para.font), color: cssColor(para.color) });
+    Object.assign(box.style, { fontFamily: fontCss(para.font), color: cssColor(para.color), textAlign: para.layout.align });
     fill(box, para, para.runs);
     const bar = makeToolbar(box, cssColor(para.color));
     box.addEventListener("keydown", (e) => {

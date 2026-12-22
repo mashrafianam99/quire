@@ -1,0 +1,650 @@
+// Reading the paragraph under a click, for textedit-pdf.js to write again: MuPDF reads the page's lines,
+// findParagraph groups the clicked line with its neighbours and records the paragraph's styles, spacing,
+// alignment and geometry, and what lies below it.
+import * as mupdf from "mupdf";
+import { describeFont } from "./textedit-fonts.js";
+
+const { Matrix, Rect } = mupdf;
+const REMOVE_INSET = 0.2;        // shrink each line's removal box so neighbouring lines are untouched
+const SAME_SIZE = 0.1;           // lines of one paragraph differ in font size by at most 10%
+const LEADING_RANGE = [0.9, 2];  // baseline gap, in font sizes, for consecutive paragraph lines
+const LEADING_SLACK = 0.2;       // ...and each gap matches the first one within 0.2 font sizes
+const ALIGN_SLACK = 0.6;         // left edges align within 0.6 font sizes
+const HANG_MAX = 4;              // a list item's text may start up to 4 font sizes right of its marker
+const JOIN_GAP = 1.2;            // pieces on one baseline closer than this (font sizes) are one line; wider gaps are table cells
+const SPACE_GAP = 0.25;          // a gap wider than this (in font sizes) between pieces is a space
+const DEFAULT_LEADING = 1.2;
+
+export const apply = ([a, b, c, d, e, f], [x, y]) => [x * a + y * c + e, x * b + y * d + f];
+const INVISIBLE_LETTER = /[\u200b\ufeff]/; // zero-width spaces (Google Docs writes them): nothing to keep, and no font has them
+const LIST_MARKER = /^\s*([•●▪◦‣■□–\-*]|\d{1,3}[.)]|[a-zA-Z][.)])\s/;
+
+export function openPdf(bytes) {
+  const doc = mupdf.Document.openDocument(bytes, "application/pdf");
+  const pdf = doc.asPDF();
+  if (!pdf) { doc.destroy(); throw new Error("Only PDF files can be edited."); }
+  if (pdf.needsPassword()) { doc.destroy(); throw new Error("Quire can't edit password-protected PDFs yet."); }
+  return pdf;
+}
+
+// ---------- reading lines ----------
+
+/** Visual lines and image boxes of a page in MuPDF page space (top-left origin, y down). */
+function readPage(page) {
+  const raw = [];
+  const images = [];
+  let line = null;
+  page.toStructuredText("preserve-whitespace,preserve-images").walk({
+    onImageBlock(bbox) { images.push(bbox); },
+    beginLine(bbox, wmode, dir) { line = { bbox, wmode, dir, chars: [] }; },
+    onChar(c, origin, font, size, quad, color) {
+      if (INVISIBLE_LETTER.test(c)) return;
+      line.chars.push({ c, origin, size, quad, color,
+        font: describeFont(font.getName(), font.isBold(), font.isItalic(), font.isMono()) });
+    },
+    endLine() { if (line.chars.length) raw.push(finishLine(line)); line = null; },
+  });
+  return { lines: mergeBaselines(raw), images };
+}
+
+/** The page-space bounds of everything drawn (fills and strokes), cut to where it shows through its clips. */
+function readDrawings(page) {
+  const drawings = [];
+  const clips = [page.getBounds()];
+  const cut = ([a, b, c, d]) => {
+    const [x0, y0, x1, y1] = clips.at(-1);
+    const r = [Math.max(a, x0), Math.max(b, y0), Math.min(c, x1), Math.min(d, y1)];
+    return r[0] < r[2] && r[1] < r[3] ? r : null;
+  };
+  const add = (r) => { const shown = cut(r); if (shown) drawings.push(shown); };
+  const pushClip = (r) => clips.push(r ? (cut(r) ?? [0, 0, 0, 0]) : clips.at(-1));
+  const device = new mupdf.Device({
+    fillPath(path, evenOdd, ctm, cs, color, alpha) { if (alpha > 0.1) add(path.getBounds(null, ctm)); },
+    strokePath(path, stroke, ctm, cs, color, alpha) { if (alpha > 0.1) add(path.getBounds(stroke, ctm)); },
+    clipPath(path, evenOdd, ctm) { pushClip(path.getBounds(null, ctm)); },
+    clipStrokePath(path, stroke, ctm) { pushClip(path.getBounds(stroke, ctm)); },
+    clipText() { pushClip(null); },
+    clipStrokeText() { pushClip(null); },
+    clipImageMask() { pushClip(null); },
+    endMask() { pushClip(null); },
+    popClip() { if (clips.length > 1) clips.pop(); },
+  });
+  try {
+    page.run(device, Matrix.identity);
+  } finally {
+    device.close();
+  }
+  return drawings;
+}
+
+const DECORATION_SIDE = 2;    // a bar or box edge this many font sizes beside the paragraph belongs to it
+const DECORATION_SHARE = 0.5; // a drawing over half the page is a background, not a decoration
+export const STRETCH = 1;            // pt; the slice of a decoration stretched to fill the space a paragraph grows by...
+const SLICE_MARGIN = 1;       // ...which drawings must cross with this much to spare above and below
+
+/**
+ * The drawings around a paragraph that should grow or shrink with it (a callout's box and accent
+ * bar, a table cell's sides): they start at or above its top and reach below its bottom, beside or
+ * behind it. Their union in page space, or null.
+ */
+function decorationsAround(drawings, para, [px0, py0, px1, py1]) {
+  const size = para[0].size;
+  const [top, bottom] = [Math.min(...para.map((l) => l.bbox[1])), Math.max(...para.map((l) => l.bbox[3]))];
+  const [left, right] = [Math.min(...para.map((l) => l.bbox[0])), Math.max(...para.map((l) => l.bbox[2]))];
+  const pageArea = (px1 - px0) * (py1 - py0);
+  const around = drawings.filter(([a, b, c, d]) => b <= top + size && d > bottom + 0.5
+    && c > left - size * DECORATION_SIDE && a < right + size * DECORATION_SIDE
+    && (c - a) * (d - b) < pageArea * DECORATION_SHARE);
+  if (!around.length) return null;
+  return {
+    rect: [Math.min(...around.map((r) => r[0])), Math.min(...around.map((r) => r[1])),
+      Math.max(...around.map((r) => r[2])), Math.max(...around.map((r) => r[3]))],
+    innerBottom: Math.min(...around.map((r) => r[3])), // the cut must stay inside all of them
+  };
+}
+
+const MIN_RISE = 0.05; // a letter this many font sizes off its line's baseline is raised or lowered (x², H₂O)
+
+const styleKey = (ch) => `${ch.font.rawName}|${ch.size.toFixed(1)}|${ch.color.join()}|${ch.rise ? ch.rise.toFixed(1) : ""}`;
+
+/** The style most of a line's letters have (a line starting with a bold word is still body text). */
+function dominantStyle(chars) {
+  const counts = new Map();
+  for (const ch of chars) if (ch.c.trim()) counts.set(styleKey(ch), (counts.get(styleKey(ch)) ?? 0) + 1);
+  const best = [...counts].sort((a, b) => b[1] - a[1])[0]?.[0];
+  return chars.find((ch) => styleKey(ch) === best) ?? chars[0];
+}
+
+function finishLine(l) {
+  const styled = dominantStyle(l.chars);
+  const start = l.chars.findIndex((ch) => ch.c.trim());
+  const end = l.chars.findIndex((ch, i) => i > start && !ch.c.trim());
+  const lastOfWord = start === -1 ? null : l.chars[(end === -1 ? l.chars.length : end) - 1];
+  const horizontal = l.wmode === 0 && Math.abs(l.dir[1]) < 0.01 && l.dir[0] > 0;
+  const baseline = styled.origin[1];
+  return {
+    ...l,
+    chars: horizontal ? l.chars.map((ch) => ({ ...ch, rise: riseOf(ch, baseline) })) : l.chars,
+    firstWordEnd: lastOfWord ? lastOfWord.quad[2] : l.bbox[0], // right edge of the first word (none: blank line)
+    text: l.chars.map((ch) => ch.c).join(""),
+    size: styled.size, font: styled.font, color: styled.color,
+    left: (l.chars[start] ?? l.chars[0]).origin[0], baseline, // spaces around a line don't count
+    right: l.chars.findLast((ch) => ch.c.trim())?.quad[2] ?? l.bbox[2],
+    horizontal,
+  };
+}
+
+/** How far below the baseline a letter sits (page space; negative is raised), 0 when it's on it. */
+function riseOf(ch, baseline) {
+  const rise = ch.origin[1] - baseline;
+  return Math.abs(rise) > ch.size * MIN_RISE ? rise : 0;
+}
+
+/** MuPDF may split one visual line into pieces (font changes, gaps); join close pieces. */
+function mergeBaselines(lines) {
+  const sorted = [...lines].sort((a, b) => a.baseline - b.baseline || a.left - b.left);
+  const out = [];
+  for (const l of sorted) {
+    const prev = out.at(-1);
+    const gap = prev ? l.bbox[0] - prev.bbox[2] : Infinity;
+    if (prev && prev.horizontal && l.horizontal && Math.abs(l.baseline - prev.baseline) < prev.size * 0.3
+      && gap > -prev.size && gap < prev.size * JOIN_GAP) {
+      const last = prev.chars.at(-1);
+      const [, y0, x0, , , y1] = last.quad; // the gap becomes a space as wide as it is
+      const space = gap > prev.size * SPACE_GAP && !/\s$/.test(prev.text)
+        ? [{ ...last, c: " ", origin: [x0, last.origin[1]], quad: [x0, y0, x0 + gap, y0, x0, y1, x0 + gap, y1] }] : [];
+      out[out.length - 1] = {
+        ...prev,
+        text: prev.text + (space.length ? " " : "") + l.text,
+        chars: [...prev.chars, ...space, ...l.chars.map((ch) => ({ ...ch, rise: riseOf(ch, prev.baseline) }))],
+        ...(prev.text.trim() ? {} : { left: l.left, firstWordEnd: l.firstWordEnd }), // nothing but spaces before it
+        right: l.text.trim() ? l.right : prev.right,
+        bbox: [prev.bbox[0], Math.min(prev.bbox[1], l.bbox[1]), l.bbox[2], Math.max(prev.bbox[3], l.bbox[3])],
+      };
+    } else {
+      out.push(l);
+    }
+  }
+  return out;
+}
+
+// ---------- grouping lines into a paragraph ----------
+
+const overlaps = (a, b) => a.bbox[0] < b.bbox[2] && b.bbox[0] < a.bbox[2];
+
+/** The nearest line below (dir 1) or above (dir -1) `line` that shares horizontal space with it. */
+function neighbour(lines, line, dir) {
+  let best = null;
+  for (const l of lines) {
+    const d = (l.baseline - line.baseline) * dir;
+    if (d > line.size * 0.3 && overlaps(l, line) && (!best || d < (best.baseline - line.baseline) * dir)) best = l;
+  }
+  return best;
+}
+
+/**
+ * Whether `below` continues the paragraph that `above` belongs to, in a column ending at `right`.
+ * `setting` is how the two are aligned with each other when that isn't on the left (see pairSetting).
+ */
+function continues(above, below, leading, right, setting) {
+  if (!above.horizontal || !below.horizontal) return false;
+  // If below's first word would have fit at the end of above, above ended its paragraph.
+  const firstWord = below.firstWordEnd - below.left;
+  const free = setting ? setting.room - (above.right - above.left) : right - above.right;
+  if (above.size * SPACE_GAP + firstWord < free - 1) return false;
+  if (Math.abs(above.size - below.size) > above.size * SAME_SIZE) return false;
+  if (above.font.bold !== below.font.bold || above.font.family !== below.font.family) return false;
+  if (LIST_MARKER.test(below.text)) return false; // a new list item starts a new paragraph
+  const gap = below.baseline - above.baseline;
+  if (gap < above.size * LEADING_RANGE[0] || gap > above.size * LEADING_RANGE[1]) return false;
+  if (leading !== undefined && Math.abs(gap - leading) > above.size * LEADING_SLACK) return false;
+  if (setting) return true;
+  const shift = below.left - above.left;
+  return Math.abs(shift) <= above.size * ALIGN_SLACK
+    || (LIST_MARKER.test(above.text) && shift > 0 && shift < above.size * HANG_MAX);
+}
+
+function collectParagraph(lines, clicked, bounds, drawings) {
+  if (!clicked.horizontal) return [clicked]; // shortcut: rotated/vertical text is edited one line at a time
+  const rightOf = (line) => columnRight(lines, [line], bounds);
+  const para = [clicked];
+  let leading;
+  for (let cur = clicked, next; (next = neighbour(lines, cur, 1))
+    && continues(cur, next, leading, rightOf(cur), pairSetting(lines, drawings, cur, next)); cur = next) {
+    leading ??= next.baseline - cur.baseline;
+    para.push(next);
+  }
+  for (let cur = clicked, prev; !LIST_MARKER.test(cur.text) && (prev = neighbour(lines, cur, -1))
+    && continues(prev, cur, leading, rightOf(prev), pairSetting(lines, drawings, prev, cur)); cur = prev) {
+    leading ??= cur.baseline - prev.baseline;
+    para.unshift(prev);
+  }
+  return para;
+}
+
+// ---------- alignment ----------
+
+const CENTRE_SLACK = 0.3;  // centres (or a centre and its column's) agree within this many font sizes
+const EDGE_SLACK = 0.5;    // pt; edges set flush agree this closely
+const MIN_INDENT = 1.5;    // a line is only centred or right-aligned with this many font sizes free beside it
+const SHARED_EDGE = 2;     // this many other lines with the same edge make it a margin, not a coincidence
+const SHORT_LINE = 0.6;    // a lone right-aligned line fills at most this share of the text's width
+
+const mid = (l) => (l.left + l.right) / 2;
+const near = (a, b, slack = EDGE_SLACK) => Math.abs(a - b) <= slack;
+
+/** How many other horizontal lines start where `line` does. */
+const sameLeft = (lines, line) => lines.filter((l) => l !== line && l.horizontal && l.text.trim() && near(l.left, line.left)).length;
+
+/** Left and right edge of all the page's text. */
+function textEdges(lines) {
+  const shown = lines.filter((l) => l.horizontal && l.text.trim());
+  return [Math.min(...shown.map((l) => l.left)), Math.max(...shown.map((l) => l.right))];
+}
+
+/** The smallest drawing that holds all of `para` with room on both sides (a box, a button, a table cell). */
+function boxAround(drawings, para) {
+  const size = para[0].size;
+  return drawings
+    .filter(([x0, y0, x1, y1]) => para.every((l) => x0 < l.left && x1 > l.right && y0 < l.baseline && y1 > l.baseline - size / 2))
+    .sort((a, b) => (a[2] - a[0]) * (a[3] - a[1]) - (b[2] - b[0]) * (b[3] - b[1]))[0] ?? null;
+}
+
+/** [left, right] around `centre` that `para` may fill: its box, else the text's margins, less any neighbour on its lines. */
+function centredColumn(lines, drawings, para, centre) {
+  const size = para[0].size;
+  const box = boxAround(drawings, para);
+  const [left, right] = box ? [box[0] + size / 2, box[2] - size / 2] : textEdges(lines);
+  const beside = lines.filter((l) => !para.includes(l) && l.text.trim()
+    && para.some((p) => l.bbox[1] < p.bbox[3] && p.bbox[1] < l.bbox[3]));
+  const half = Math.min(centre - left, right - centre,
+    ...beside.map((l) => (mid(l) < centre ? centre - l.right : l.left - centre) - size * SPACE_GAP * 2));
+  const own = Math.max(...para.map((l) => l.right - l.left)) / 2;
+  return [centre - Math.max(half, own), centre + Math.max(half, own)];
+}
+
+/** How far left a right-aligned `para` may reach: its neighbour on the left, else the text's left margin. */
+function rightColumnStart(lines, para) {
+  const own = Math.min(...para.map((l) => l.left));
+  const beside = lines.filter((l) => !para.includes(l) && l.text.trim() && l.right <= own
+    && para.some((p) => l.bbox[1] < p.bbox[3] && p.bbox[1] < l.bbox[3]));
+  return Math.min(own, Math.max(textEdges(lines)[0], ...beside.map((l) => l.right + para[0].size * SPACE_GAP * 2)));
+}
+
+/**
+ * When two lines are centred on each other, or flush right, rather than aligned on the left:
+ * {align, room: how wide their column is}. A first line's indent isn't mistaken for either, since
+ * the line under it starts at a margin other lines share.
+ */
+function pairSetting(lines, drawings, above, below) {
+  if (!above.horizontal || !below.horizontal || near(above.left, below.left)) return null;
+  if (LIST_MARKER.test(above.text) || [above, below].some((l) => sameLeft(lines, l) >= SHARED_EDGE)) return null;
+  const apart = Math.abs(above.left - below.left) > above.size * ALIGN_SLACK; // else it may be left-aligned, not quite exactly
+  if (apart && near(mid(above), mid(below), above.size * CENTRE_SLACK)) {
+    const [left, right] = centredColumn(lines, drawings, [above, below], mid(above));
+    return { align: "center", room: right - left };
+  }
+  if (near(above.right, below.right)) return { align: "right", room: above.right - rightColumnStart(lines, [above, below]) };
+  return null;
+}
+
+/**
+ * How the paragraph is set: "left", "center", "right" or "justify", with the column [left, right]
+ * it's set in (page space; for left it's worked out by columnRight).
+ */
+function alignmentOf(lines, drawings, para, [px0, , px1]) {
+  const [first] = para;
+  if (!first.horizontal || !first.text.trim()) return { align: "left" };
+  const { size } = first;
+  const others = lines.filter((l) => !para.includes(l) && l.horizontal && l.text.trim());
+  const lefts = para.slice(1).every((l) => near(l.left, para[1].left)); // all but a first line's indent
+  if (para.length > 1 && !lefts || para.length === 2 && !near(first.left, para[1].left)) {
+    const setting = pairSetting(lines, drawings, first, para[1]);
+    if (setting?.align === "right") return { align: "right", column: [rightColumnStart(lines, para), first.right] };
+    if (setting) return { align: "center", column: centredColumn(lines, drawings, para, mid(first)) };
+  }
+  // justified: lines that start together also end together, all but each paragraph's last
+  const full = para.slice(0, -1);
+  const bodyLeft = (para[1] ?? first).left;
+  const edge = full.at(-1)?.right ?? first.right;
+  const flush = [...full, ...others.filter((l) => near(l.left, bodyLeft))].filter((l) => near(l.right, edge));
+  // (one line alone can't tell: cells of a column often end together too)
+  if (full.length && full.every((l) => near(l.right, edge)) && flush.length > SHARED_EDGE) return { align: "justify", column: [bodyLeft, edge] };
+  if (para.length > 1) return { align: "left" };
+
+  // one line: judged by the box it's in, else by the page and the other lines
+  const free = size * MIN_INDENT;
+  const box = boxAround(drawings, para);
+  if (box && first.left - box[0] > free && near(mid(first), (box[0] + box[2]) / 2, size * CENTRE_SLACK)) {
+    return { align: "center", column: centredColumn(lines, drawings, para, (box[0] + box[2]) / 2) };
+  }
+  if (sameLeft(lines, first) >= SHARED_EDGE) return { align: "left" };
+  // figures in a column that end together but start apart
+  const flushRight = others.filter((l) => near(l.right, first.right) && overlaps(l, first));
+  const [left, right] = textEdges(others.length ? others : para);
+  const short = first.right - first.left < (right - left) * SHORT_LINE;
+  if (short && first.left - left > free) {
+    if (flushRight.filter((l) => !near(l.left, first.left)).length >= SHARED_EDGE || near(first.right, right)) {
+      return { align: "right", column: [rightColumnStart(lines, para), first.right] };
+    }
+  }
+  const centre = [(px0 + px1) / 2, (left + right) / 2].find((x) => near(mid(first), x, size * CENTRE_SLACK));
+  if (centre !== undefined && first.left - left > free) {
+    return { align: "center", column: centredColumn(lines, drawings, para, centre) };
+  }
+  return { align: "left" };
+}
+
+/**
+ * Join a paragraph's lines into one string; returns the text, where each line starts in it (`starts`,
+ * counting the spaces dropped before it), its style runs, and `original`: each line's [start, end) and
+ * left edge, and for every unit of the text how far it is to the next letter (null across lines).
+ */
+function joinLines(para) {
+  let text = "";
+  const units = []; // one per UTF-16 unit of text
+  const starts = [];
+  const lines = [];
+  para.forEach((l, i) => {
+    const lead = l.text.length - l.text.trimStart().length;
+    const piece = l.text.replace(/\s+$/, "").slice(lead);
+    if (i > 0 && !text.endsWith("-")) { // keep hyphenated words joined as they were
+      text += " ";
+      units.push({ ch: units.at(-1)?.ch ?? l.chars[0], advance: null });
+    }
+    starts.push(text.length - lead);
+    lines.push({ start: text.length, end: text.length + piece.length, left: l.left });
+    text += piece;
+    const own = l.chars.flatMap((ch, k) => Array.from({ length: ch.c.length }, () => ({ ch, advance: advanceOf(l, k) })));
+    units.push(...own.slice(lead, lead + piece.length));
+  });
+  const original = { lines, advances: units.map((u) => u.advance),
+    // the rest of a ligature: a letter without a width of its own
+    joined: units.map(({ ch }) => Boolean(ch.c.trim()) && ch.quad[2] - ch.quad[0] === 0 && ch.quad[3] - ch.quad[1] === 0) };
+  return { text, starts, original, ...styleRuns(text, units.map((u) => u.ch)) };
+}
+
+/** How far it is from letter `i` of a line to the next one, or null for the last. */
+function advanceOf({ chars, dir: [dx, dy] }, i) {
+  const [ch, next] = [chars[i], chars[i + 1]];
+  return next ? (next.origin[0] - ch.origin[0]) * dx + (next.origin[1] - ch.origin[1]) * dy : null;
+}
+
+/** Split text into runs of one style: {runs: [{text, style}], styles: [{font, size, color, rise, key}]}. */
+function styleRuns(text, charStyles) {
+  const styles = [];
+  const keys = [];
+  const runs = [];
+  [...text].reduce((i, ch) => {
+    const key = styleKey(charStyles[i]);
+    let style = keys.indexOf(key);
+    if (style === -1) {
+      const { font, size, color, rise = 0 } = charStyles[i];
+      style = styles.push({ font, size, color, rise, key }) - 1;
+      keys.push(key);
+    }
+    if (runs.at(-1)?.style === style) runs.at(-1).text += ch;
+    else runs.push({ text: ch, style });
+    return i + ch.length;
+  }, 0);
+  return { runs, styles };
+}
+
+/**
+ * Where the paragraph's column ends: the furthest right edge of lines aligned with it, but
+ * never past text sitting to its right on the same lines (a neighbouring table cell or column).
+ */
+function columnRight(lines, para, pageBounds) {
+  const left = para[0].left, size = para[0].size;
+  const own = Math.max(...para.map((l) => l.bbox[2]));
+  const aligned = lines.filter((l) => l.horizontal && !para.includes(l)
+    && Math.abs(l.left - left) <= size * ALIGN_SLACK);
+  const right = aligned.length
+    ? Math.max(own, ...aligned.map((l) => l.bbox[2]))
+    : Math.max(own, pageBounds[2] - (left - pageBounds[0])); // nothing aligned: mirror the left margin
+  const neighbours = lines.filter((l) => !para.includes(l) && l.bbox[0] >= own
+    && para.some((p) => l.bbox[1] < p.bbox[3] && p.bbox[1] < l.bbox[3])); // shares a line's height
+  return Math.min(right, ...neighbours.map((l) => l.bbox[0] - size * SPACE_GAP * 2));
+}
+
+const MAX_KERN = 0.3;     // a letter moved further than this (font sizes) wasn't kerned but placed
+const MIN_TRACKING = 0.005;
+const median = (values) => [...values].sort((a, b) => a - b)[values.length >> 1];
+
+/**
+ * How the PDF spaces the letters of one style, in font sizes: `pairs` ("AV" -> how much closer or
+ * further than the letters' own widths), `track` (letter spacing: what most of the paragraph's pairs get) and
+ * `space` (how wide a space is). Kerning is learned from the whole page, spaces from the
+ * paragraph only (in justified text, from its last line: the others' are stretched).
+ */
+function spacingOf(key, lines, para, align) {
+  const pairs = new Map();
+  const spaces = [];
+  const natural = align === "justify" ? para.slice(-1) : para;
+  for (const line of [...para, ...lines.filter((l) => !para.includes(l))]) {
+    const [dx, dy] = line.dir;
+    const isOwn = para.includes(line);
+    line.chars.forEach((ch, i) => {
+      const next = line.chars[i + 1];
+      if (!next || styleKey(ch) !== key) return;
+      const advance = advanceOf(line, i) / ch.size;
+      const width = ((ch.quad[2] - ch.quad[0]) * dx + (ch.quad[3] - ch.quad[1]) * dy) / ch.size;
+      if (ch.c === " ") {
+        if (natural.includes(line) && advance > 0) spaces.push(advance);
+      } else if (Math.abs(advance - width) < MAX_KERN) {
+        const pair = ch.c + next.c;
+        const known = pairs.get(pair) ?? { isOwn, seen: [] };
+        if (known.isOwn === isOwn) known.seen.push(advance - width); // the paragraph's own count first
+        pairs.set(pair, known);
+      }
+    });
+  }
+  const kerns = new Map([...pairs].map(([pair, { seen }]) => [pair, median(seen)]));
+  const own = [...pairs].filter(([, { isOwn }]) => isOwn).map(([pair]) => kerns.get(pair));
+  const track = own.length ? median(own) : 0;
+  return { pairs: kerns, track: Math.abs(track) < MIN_TRACKING ? 0 : track, space: spaces.length ? median(spaces) : null };
+}
+
+/** Line spacing for a one-line paragraph: the smallest normal gap to a same-size line nearby. */
+function nearbyLeading(lines, line) {
+  const gaps = lines
+    .filter((l) => l !== line && l.horizontal && Math.abs(l.size - line.size) <= line.size * SAME_SIZE)
+    .map((l) => Math.abs(l.baseline - line.baseline))
+    .filter((g) => g >= line.size * LEADING_RANGE[0] && g <= line.size * LEADING_RANGE[1]);
+  return gaps.length ? Math.min(...gaps) : line.size * DEFAULT_LEADING;
+}
+
+/** Free space under the paragraph before the next text (or the page edge). */
+function spaceBelow(lines, para, pageBounds) {
+  const last = para.at(-1);
+  const below = lines.filter((l) => !para.includes(l) && l.bbox[1] > last.bbox[1] && overlaps(l, last));
+  const nextTop = Math.min(pageBounds[3], ...below.map((l) => l.bbox[1]));
+  return nextTop - last.bbox[3];
+}
+
+const FOOTER_BAND = 0.12; // a running footer sits in the bottom 12% of the page...
+const FOOTER_GAP = 2;     // ...with at least 2 of its line heights of space above it
+
+/** Top of the page's running footer (page number, "Prepared by …"), or null when it has none. */
+function footerTop(lines, [, py0, , py1]) {
+  const bandTop = py1 - (py1 - py0) * FOOTER_BAND;
+  const [lowest, ...rest] = [...lines].sort((a, b) => b.bbox[3] - a.bbox[3]);
+  if (!lowest) return null;
+  let top = lowest.bbox[1];
+  let height = lowest.bbox[3] - lowest.bbox[1];
+  for (const l of rest) {
+    if (top < bandTop) return null; // the bottom cluster reaches up into the body: no footer
+    if (top - l.bbox[3] >= height * FOOTER_GAP) return top;
+    top = Math.min(top, l.bbox[1]);
+    height = Math.max(height, l.bbox[3] - l.bbox[1]);
+  }
+  return null; // the whole page is one cluster
+}
+
+/**
+ * The block that has to move down when the paragraph grows: from the paragraph's bottom to the
+ * running footer (or the page's bottom), as wide as the gap to any column beside it. Null when
+ * nothing is below. `bottom` is the lowest text or image in it; `limit` is how low it may go.
+ */
+function blockBelow(lines, images, drawings, para, bounds, withDecorations = true) {
+  const [px0, py0, px1, py1] = bounds;
+  const top = para.at(-1).bbox[3];
+  const footer = footerTop(lines, bounds);
+  const floor = footer !== null && footer > top ? footer : py1;
+  const colLeft = Math.min(...para.map((l) => l.bbox[0]));
+  const colRight = Math.max(...para.map((l) => l.bbox[2]));
+  const under = lines.filter((l) => !para.includes(l) && l.bbox[1] >= top && l.bbox[1] < floor);
+  const leftOf = under.filter((l) => l.bbox[2] <= colLeft).map((l) => l.bbox[2]);
+  const rightOf = under.filter((l) => l.bbox[0] >= colRight).map((l) => l.bbox[0]);
+  let x0 = leftOf.length ? (Math.max(...leftOf) + colLeft) / 2 : px0;
+  let x1 = rightOf.length ? (Math.min(...rightOf) + colRight) / 2 : px1;
+  // Widen until no line below crosses a side (a wide line or a table row would be cut in two).
+  for (let widened = true; widened;) {
+    widened = false;
+    for (const { bbox: [a, , c] } of under) {
+      if (a < x0 && c > x0 && x0 > px0) { x0 = Math.max(px0, a - 1); widened = true; }
+      if (a < x1 && c > x1 && x1 < px1) { x1 = Math.min(px1, c + 1); widened = true; }
+    }
+  }
+  // a box or bar around the paragraph grows with it, if the block holds it whole across
+  const found = withDecorations ? decorationsAround(drawings, para, bounds) : null;
+  const deco = found && found.rect[0] >= x0 - 1 && found.rect[2] <= x1 + 1 && found.rect[3] <= floor ? found : null;
+  // shortcut: other vector drawings aren't measured for the off-page check (they are for splitting it)
+  // (the box around the paragraph starts above it; everything else counts only if it starts below)
+  const content = [...under.map((l) => l.bbox), ...images, ...(deco ? [deco.rect] : [])]
+    .filter((r) => (r[1] >= top || r === deco?.rect) && r[1] < floor && r[0] < x1 && r[2] > x0);
+  if (!content.length) return null;
+  // cut mid-gap, not along the text's edge: decorations reaching just past the paragraph (an accent
+  // bar, an underline) stay whole above the cut instead of a sliver of them moving down; a box
+  // around it is cut inside, so its bottom moves with what's below
+  // ...but above any line beside the paragraph that reaches across it, so that line moves whole
+  // (repeat: raising the cut can make it cross another line)
+  const nextTop = Math.min(...content.map((b) => (b === deco?.rect ? Infinity : b[1])));
+  let cut = Math.min((top + nextTop) / 2, deco ? (top + deco.innerBottom) / 2 : Infinity);
+  for (let raised = true; raised;) {
+    raised = false;
+    for (const l of lines) {
+      const [a, b, c, d] = l.bbox;
+      if (!para.includes(l) && b < cut && d > cut && a < x1 && c > x0) {
+        cut = b;
+        raised = true;
+      }
+    }
+  }
+  // the slice that gets stretched must be plain: everything crossing it runs straight through (a
+  // box's sides, a bar, a fill), not a divider or an arrowhead that starts or ends there
+  const [sx0, , sx1] = deco?.rect ?? [];
+  const plain = deco && drawings.every(([a, b, c, d]) => !(a < sx1 && c > sx0 && b < cut && d > cut - STRETCH)
+    || (b < cut - STRETCH - SLICE_MARGIN && d > cut + SLICE_MARGIN));
+  // not plain: the decoration isn't used, so neither is the cut it moved (the block is as without it)
+  if (deco && !plain) return blockBelow(lines, images, drawings, para, bounds, false);
+  // how high the block may rise when the paragraph shrinks: not into anything above the cut
+  // that isn't the paragraph (a figure or a column beside it)
+  const above = [...lines.filter((l) => !para.includes(l)).map((l) => l.bbox), ...images]
+    .filter(([a, b, c]) => b < cut && a < x1 && c > x0);
+  return {
+    rect: [x0, cut, x1, floor],
+    bottom: Math.max(...content.map((b) => b[3])),
+    limit: floor === py1 ? py1 : floor - para.at(-1).size, // keep a line's space above the footer
+    ceiling: Math.max(py0, ...above.map((b) => b[3])),
+    deco: deco?.rect ?? null, // page space; its part above the cut is redrawn, a slice of it stretched
+    // what's in the block, [top, bottom] each, so it can be split between two pages at a gap
+    items: [...content, ...drawings.filter(([a, b, c, d]) => b >= cut && d <= floor && a < x1 && c > x0)]
+      .filter(([, b]) => b >= cut).map(([, b, , d]) => [b, d]),
+  };
+}
+
+/** Where the page's content starts: the top of its highest text or picture (page space). */
+function contentTop(lines, images, [, py0]) {
+  const tops = [...lines.map((l) => l.bbox[1]), ...images.map((b) => b[1])];
+  return tops.length ? Math.min(...tops) : py0;
+}
+
+// ---------- public: find ----------
+
+const inside = ([x0, y0, x1, y1], [x, y]) => x >= x0 && x <= x1 && y >= y0 && y <= y1;
+
+/**
+ * The paragraph of text under `point` ([x, y] in PDF user space) on page `pageIndex` (0-based).
+ * Coordinates named *Page are MuPDF page space; `rect` is PDF user space for drawing the editor.
+ * @returns {null | object}
+ */
+export function findParagraph(bytes, pageIndex, point) {
+  const pdf = openPdf(bytes);
+  try {
+    const page = pdf.loadPage(pageIndex);
+    const toPage = page.getTransform();
+    const toUser = Matrix.invert(toPage);
+    const p = apply(toPage, point);
+    const { lines, images } = readPage(page);
+    const clicked = lines.find((l) => inside(l.bbox, p));
+    if (!clicked) return null;
+    if (clicked.wmode !== 0) throw new Error("Vertical text can't be edited yet.");
+
+    const bounds = page.getBounds();
+    const drawings = readDrawings(page);
+    const para = collectParagraph(lines, clicked, bounds, drawings);
+    const { text, starts, original, runs, styles } = joinLines(para);
+    const [dx, dy] = clicked.dir;
+    const along = ([x, y]) => x * dx + y * dy;
+    const caretInLine = clicked.chars.filter((ch) => {
+      const q = ch.quad;
+      return along([(q[0] + q[2]) / 2, (q[1] + q[3]) / 2]) < along(p);
+    }).length;
+    const lineIndex = para.indexOf(clicked);
+    const caret = Math.min(text.length, Math.max(0, starts[lineIndex] + caretInLine));
+
+    const first = para[0];
+    const leading = para.length > 1
+      ? (para.at(-1).baseline - first.baseline) / (para.length - 1) : nearbyLeading(lines, first);
+    const { align, column } = alignmentOf(lines, drawings, para, bounds);
+    const right = column?.[1] ?? (first.horizontal ? columnRight(lines, para, bounds) : Infinity);
+    const bodyLeft = para[1]?.left ?? first.left;
+    const editLeft = Math.min(first.left, bodyLeft, column?.[0] ?? Infinity);
+    const top = Math.min(...para.map((l) => l.bbox[1]));
+    const bottom = Math.max(...para.map((l) => l.bbox[3]));
+    const editRight = Number.isFinite(right) ? right : Math.max(...para.map((l) => l.bbox[2]));
+    const [ux, uy] = [toUser[0] * dx + toUser[2] * dy, toUser[1] * dx + toUser[3] * dy];
+    const below = first.horizontal ? blockBelow(lines, images, drawings, para, bounds) : null;
+    const footer = footerTop(lines, bounds);
+
+    return {
+      pageIndex,
+      text,
+      caret,
+      lineCount: para.length,
+      rect: Rect.transform([editLeft, top, editRight, bottom], toUser),
+      removeRects: para.map(({ bbox: [x0, y0, x1, y1], dir }) => {
+        if (Math.abs(dir[1]) > Math.abs(dir[0])) { // the line runs down the page: its neighbours are left and right
+          const inset = (x1 - x0) * REMOVE_INSET;
+          return [x0 + inset, y0, x1 - inset, y1];
+        }
+        const inset = (y1 - y0) * REMOVE_INSET;
+        return [x0, y0 + inset, x1, y1 - inset];
+      }),
+      layout: {
+        firstPage: first.horizontal ? [first.left, first.baseline] : first.chars[0].origin, // first baseline start, page space
+        firstLeft: first.left, bodyLeft, right, leading, dir: clicked.dir,
+        baselines: first.horizontal ? para.map((l) => l.baseline - first.baseline) : [0], // each line's, below the first
+        align, columnLeft: column?.[0], // "left", "center", "right" or "justify"; where a centred or right column starts
+        spaceBelow: spaceBelow(lines, para, bounds),
+        below,
+        // for flowing onto a new page: how low text may go, where a page's content starts, and how
+        // far the first baseline sits below the paragraph's top
+        limit: below?.limit ?? (footer !== null && footer > bottom ? footer - first.size : bounds[3]),
+        contentTop: contentTop(lines, images, bounds),
+        ascent: first.chars[0].origin[1] - first.bbox[1],
+      },
+      toUser,
+      angle: (Math.atan2(uy, ux) * 180) / Math.PI,
+      size: first.size,
+      color: first.color,
+      font: first.font,
+      runs, // [{text, style}] covering `text`; style indexes `styles`
+      original, // where the text's lines and letters are now (see joinLines), so unchanged lines can stay exactly so
+      styles: styles.map((s) => ({ ...s, spacing: spacingOf(s.key, lines, para, align) })), // [{font, size, color, rise, spacing}]
+    };
+  } finally {
+    pdf.destroy();
+  }
+}

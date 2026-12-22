@@ -388,16 +388,17 @@ test("writes new text in the paragraph's own embedded font", async () => {
   assert.deepEqual([...line.fonts].map((n) => n.replace(/-\d+$/, "")), ["LiberationSans"]);
 });
 
-test("falls back to a standard font when the embedded one has no character map", async () => {
+test("reuses a font that has no character map, by its own codes, and only borrows letters it lacks", async () => {
   const bytes = await embeddedFontPdf({ subset: true }); // pdf-lib subsets drop the cmap
   const para = findParagraph(bytes, 0, [100, 704]);
 
-  const result = await replaceParagraph(bytes, para, "Lots of letters here!");
+  const result = await replaceParagraph(bytes, para, "Lots of other letters here!");
 
-  assert.equal(result.usedOwnFont, false);
+  assert.equal(result.usedOwnFont, true);
+  assert.deepEqual(result.fallbackChars, ["!"]);
   const line = linesOf(result.bytes).find((l) => l.text.startsWith("Lots"));
-  assert.equal(line.text, "Lots of letters here!");
-  assert.ok([...line.fonts].every((n) => /Helvetica/.test(n)), [...line.fonts].join());
+  assert.equal(line.text, "Lots of other letters here!");
+  assert.equal(fontsOfWord(result.bytes, "other").join(), "LiberationSans");
 });
 
 // ---------- bold and italic inside a paragraph ----------
