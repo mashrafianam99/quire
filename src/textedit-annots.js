@@ -131,7 +131,7 @@ export function linksOver(page, para) {
  * @param {{page: PDFPage, para: object, text: string,  (only para.toUser is needed when no paragraph was edited)
  *   written: {page: PDFPage, at: number, end: number, line: number, left: number, right: number, baseline: number}[],
  *   movedBy: (box: number[]) => {page: PDFPage, down: number}|null}} edit `written`: every new letter's place
- *   (page space); `movedBy`: where content under `box` (page space) went, null when it stayed; `linkAt`: each letter's
+ *   (page space); `movedBy`: where content under `box` (page space) went, null when it stayed, without a page when it's gone; `linkAt`: each letter's
  *   link, {keep: an index into para.links} or {url}, when the edit says so itself (null: links follow their words)
  */
 export function putAnnotsBack(doc, { page, para, text, written, movedBy, linkAt = null }) {
@@ -173,6 +173,16 @@ function addLink(doc, { para, text, written }, [start, end], url) {
 }
 const percentCoded = (c) => [...new TextEncoder().encode(c)].map((b) => `%${b.toString(16).toUpperCase()}`).join("");
 
+/** Take what a field shows on a page, or a field, out of the form, and a field with nothing left to show too. */
+function leaveForm(doc, item, dict) {
+  const field = dict.lookupMaybe(name("Parent"), PDFDict);
+  const list = field ? field.lookupMaybe(name("Kids"), PDFArray) : doc.catalog.lookupMaybe(name("AcroForm"), PDFDict)?.lookupMaybe(name("Fields"), PDFArray);
+  const at = list?.indexOf(item) ?? -1;
+  if (at === -1) return;
+  list.remove(at);
+  if (field && !list.size()) leaveForm(doc, dict.get(name("Parent")), field);
+}
+
 function returnAnnots(doc, { page, para, text, written, movedBy, wanted }) {
   const aside = page.node.lookupMaybe(name(ASIDE), PDFArray);
   page.node.delete(name(ASIDE));
@@ -200,6 +210,12 @@ function returnAnnots(doc, { page, para, text, written, movedBy, wanted }) {
     }
     const all = boxes.reduce((a, b) => [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[2], b[2]), Math.max(a[3], b[3])]);
     const to = movedBy(all);
+    if (to?.page === null) {
+      sent.set(item, null);
+      if (subtype === "Widget") leaveForm(doc, item, dict);
+      if (item instanceof PDFRef) doc.context.delete(item);
+      return undefined;
+    }
     if (to) translate(dict, [para.toUser[2] * to.down, para.toUser[3] * to.down]);
     sent.set(item, to?.page ?? page);
     return add(to?.page ?? page, item);

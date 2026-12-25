@@ -1,9 +1,9 @@
 // Pictures on a page: find the one under a point, then move, resize, replace or delete it. The page's drawing
 // instructions are read for where each picture is drawn; a changed one is drawn again at the same place in them, so
 // what lay over or under it still does, with its own crop and transparency. Only that one instruction changes.
-import { PDFArray, PDFDict, PDFDocument, PDFName, PDFNumber, PDFRawStream, PDFStream, decodePDFRawStream } from "pdf-lib";
+import { PDFArray, PDFDict, PDFName, PDFNumber, PDFRawStream, PDFStream, decodePDFRawStream } from "pdf-lib";
 import { imagesToPdf } from "./image-to-pdf.js";
-import { openPdf } from "./textedit-read.js";
+import { loadDoc, openPdf, saveDoc, saved } from "./textedit-lines.js";
 
 const BACKGROUND_SHARE = 0.8; // a picture over this much of the page is its background, or a scan
 const MAX_DEPTH = 12;         // of forms drawn inside forms
@@ -68,12 +68,12 @@ export function* operators(s) {
   }
 }
 
-const latin1 = (bytes) => {
+export const latin1 = (bytes) => {
   let s = "";
   for (let i = 0; i < bytes.length; i += 8192) s += String.fromCharCode(...bytes.subarray(i, i + 8192));
   return s;
 };
-const toBytes = (s) => Uint8Array.from(s, (c) => c.charCodeAt(0));
+export const toBytes = (s) => Uint8Array.from(s, (c) => c.charCodeAt(0));
 
 function textOf(contents) {
   const streams = contents instanceof PDFArray ? contents.asArray().map((_, i) => contents.lookup(i)) : [contents];
@@ -81,7 +81,7 @@ function textOf(contents) {
 }
 const numbers = (array) => (array instanceof PDFArray ? array.asArray().map((_, i) => array.lookup(i, PDFNumber).asNumber()) : null);
 const entry = (resources, kind, name) => resources?.lookupMaybe(PDFName.of(kind), PDFDict)?.get(PDFName.of(name));
-const decodeName = (token) => token.slice(1).replace(/#([0-9a-f]{2})/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+export const decodeName = (token) => token.slice(1).replace(/#([0-9a-f]{2})/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
 
 /**
  * Every picture the page draws, in drawing order. `chain` is the page's instructions and those of the forms the picture
@@ -168,7 +168,7 @@ const summary = ({ box, isBackground }, order, pageIndex) => ({ pageIndex, order
 
 /** The topmost picture at `point` ([x, y] in PDF user space), or null: {pageIndex, order, box: [x0, y0, x1, y1]}. */
 export async function findPicture(bytes, pageIndex, [px, py]) {
-  const doc = await PDFDocument.load(bytes, { updateMetadata: false });
+  const doc = await loadDoc(bytes, { updateMetadata: false });
   return picturesOf(doc, doc.getPage(pageIndex)).map((p, i) => summary(p, i, pageIndex))
     .findLast(({ box: [x0, y0, x1, y1] }) => px >= x0 && px <= x1 && py >= y0 && py <= y1) ?? null;
 }
@@ -262,7 +262,7 @@ function fitInto([x0, y0, x1, y1], [a, b], width, height) {
  * @returns {Promise<{bytes: Uint8Array, picture: object|null}>} `picture`: the picture as findPicture gives it, in the new bytes
  */
 export async function changePicture(bytes, { pageIndex, order }, { box, image, remove = false }) {
-  const doc = await PDFDocument.load(bytes, { updateMetadata: false });
+  const doc = await loadDoc(bytes, { updateMetadata: false });
   const page = doc.getPage(pageIndex);
   const picture = picturesOf(doc, page)[order];
   if (!picture) throw new Error("That picture isn't on the page any more.");
@@ -342,9 +342,9 @@ export async function changePicture(bytes, { pageIndex, order }, { box, image, r
 
   const all = picturesOf(doc, page);
   const now = remove ? -1 : all.findLastIndex((p) => contains(p.box, to ?? from) && contains(to ?? from, p.box));
-  const pdf = openPdf(await doc.save()); // drops what nothing draws any more: a deleted picture is gone from the file
+  const pdf = openPdf(await saveDoc(doc)); // drops what nothing draws any more: a deleted picture is gone from the file
   try {
-    return { bytes: pdf.saveToBuffer("garbage=compact").asUint8Array().slice(), picture: now === -1 ? null : summary(all[now], now, pageIndex) };
+    return { bytes: saved(pdf), picture: now === -1 ? null : summary(all[now], now, pageIndex) };
   } finally {
     pdf.destroy();
   }

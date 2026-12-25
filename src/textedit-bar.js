@@ -1,7 +1,8 @@
 // The bar above the text edit box: move, font, size, bold, italic, underline, strikethrough, colour, link, alignment,
-// line spacing, copying the style, taking in the next paragraph, and delete. Buttons never take the focus, so the box
-// keeps its selection; the lists and inputs do, so the box's last selection is put back before they act.
-import { familiesOf } from "./fontnames.js";
+// line spacing, copying the style, taking in the next paragraph, a table's rows, and delete; also spelling, and letters the PDF has no
+// text for. Buttons never take the focus, so the box keeps its selection; the lists and inputs do, so the box's last selection is put
+// back before they act.
+import { UNNAMED, familiesOf } from "./fontnames.js";
 import { linkTo } from "./links.js";
 import { watchSpelling } from "./textedit-spell.js";
 import { blockAt, blocksOf, cssColor, lineHeightOf, linkAt, lookOf } from "./textedit-box.js";
@@ -77,10 +78,11 @@ function selectAround(box) {
  * @param {HTMLElement} box the edit box
  * @param {object[]} paras what's edited: paragraphs from findParagraph, sharing their styles
  * @param {{onLook: () => void, onDelete: () => void, onClose: (apply: boolean) => void, onMore: (() => void)|null,
- *   onCopyStyle: (style: object) => void}} hooks onLook: the text's look changed, so the box must be
- *   styled again; onMore: take in the next paragraph; onCopyStyle: the look at the caret, for another paragraph
+ *   onRow: ((row: "add"|"delete") => void)|null, onNames: (names: object[]) => void, onCopyStyle: (style: object) => void}} hooks onLook: the
+ *   text's look changed, so the box must be styled again; onMore: take in the next paragraph; onRow: add a row under the table's row that's
+ *   edited, or delete that; onNames: which letters those `ask` showed are; onCopyStyle: the look at the caret, for another paragraph
  */
-export function createTextBar(box, paras, { onLook, onDelete, onClose, onMore, onCopyStyle }) {
+export function createTextBar(box, paras, { onLook, onDelete, onClose, onMore, onRow, onNames, onCopyStyle }) {
   const [para] = paras; // (fonts and styles are the page's)
   const families = familiesOf(para.fonts);
   const bar = document.createElement("div");
@@ -101,9 +103,12 @@ export function createTextBar(box, paras, { onLook, onDelete, onClose, onMore, o
     <select data-spacing aria-label="Line spacing" title="Line spacing"></select>
     <button type="button" data-copy-style aria-label="Copy this style to another paragraph" title="Copy this style, then click the paragraph that gets it">${icon("brush")}</button>
     <button type="button" data-more aria-label="Also edit the next paragraph" title="Also edit the next paragraph">${icon("more-below")}</button>
+    <button type="button" data-row="add" aria-label="Add a row below" title="Add a row below">${icon("row-add")}</button>
+    <button type="button" data-row="delete" aria-label="Delete this row" title="Delete this row">${icon("row-delete")}</button>
     <button type="button" data-delete aria-label="Delete this text" title="Delete this text">${icon("trash")}</button>
     <button type="button" class="done" data-done aria-label="Apply (Ctrl+Enter)" title="Apply (Ctrl+Enter)">${icon("check")}</button>
     <div class="spell-row" role="group" aria-label="Spelling" hidden></div>
+    <form class="letters-row" aria-label="Letters without text" autocomplete="off" hidden></form>
     <form class="link-row" hidden>
       <input data-url type="text" inputmode="url" autocomplete="off" spellcheck="false" aria-label="Where the link goes" placeholder="example.com or name@example.com" />
       <button type="submit">Set link</button>
@@ -265,6 +270,29 @@ export function createTextBar(box, paras, { onLook, onDelete, onClose, onMore, o
   });
   spelling.check();
 
+  // ---------- letters without text ----------
+  const lettersRow = $(".letters-row");
+  /** Ask which letters these are: suggestLetters' names, each with `families`, the CSS names of the PDF's own font to show it in. */
+  const ask = (letters) => {
+    const fields = letters.map(({ glyph, is, families }, i) => {
+      const shape = Object.assign(document.createElement("span"), { textContent: String.fromCodePoint(UNNAMED + glyph) });
+      shape.style.fontFamily = families.join(", ");
+      const input = Object.assign(document.createElement("input"), { value: is, maxLength: 4, spellcheck: false });
+      input.setAttribute("aria-label", `Unknown letter ${i + 1} of ${letters.length} is`);
+      const label = document.createElement("label");
+      label.append(shape, input);
+      return label;
+    });
+    lettersRow.replaceChildren("The PDF doesn't say which letters these are. Are Quire's guesses right?", ...fields,
+      Object.assign(document.createElement("button"), { type: "submit", textContent: "Use these letters" }));
+    lettersRow.hidden = !letters.length;
+    lettersRow.onsubmit = (e) => {
+      e.preventDefault();
+      onNames(letters.map((letter, i) => ({ ...letter, is: fields[i].lastChild.value.trim() })).filter(({ is }) => is));
+    };
+    onLook(); // the bar's height changed
+  };
+
   // ---------- the rest ----------
   $("[data-copy-style]").onclick = () => {
     const el = lookAt();
@@ -278,6 +306,7 @@ export function createTextBar(box, paras, { onLook, onDelete, onClose, onMore, o
   };
   $("[data-more]").hidden = !onMore;
   $("[data-more]").onclick = onMore;
+  for (const b of bar.querySelectorAll("[data-row]")) Object.assign(b, { hidden: !onRow, onclick: () => onRow(b.dataset.row) });
   $("[data-done]").onclick = () => onClose(true);
   $("[data-delete]").onclick = onDelete;
   bar.addEventListener("keydown", (e) => {
@@ -287,5 +316,5 @@ export function createTextBar(box, paras, { onLook, onDelete, onClose, onMore, o
     else if (e.key === "Enter" && e.target === size) { e.preventDefault(); size.onchange(); }
   });
   show();
-  return { bar, handle: $("[data-move]"), checkSpelling: spelling.check, destroy: () => { spelling.stop(); document.removeEventListener("selectionchange", track); bar.remove(); } };
+  return { bar, ask, handle: $("[data-move]"), checkSpelling: spelling.check, destroy: () => { spelling.stop(); document.removeEventListener("selectionchange", track); bar.remove(); } };
 }

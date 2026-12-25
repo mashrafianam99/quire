@@ -26,6 +26,10 @@ test("names, code, addresses and numbers aren't checked, and neither is another 
   assert.deepEqual(wrongIn("penelitian ini bertujuan untuk menganalisis penerapan kecerdasan buatan"), []);
 });
 
+test("a word with a letter the PDF has no text for isn't checked", () => {
+  assert.deepEqual(wrongIn(`Three quar\u{f0002}ters of them and the wri\ufffdtten words are here`), []);
+});
+
 test("a word the user adds is right from then on", () => {
   const spelling = createSpelling(words);
   assert.deepEqual(wrongIn("We opened the quirelet for them", spelling), ["quirelet"]);

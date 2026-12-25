@@ -4,7 +4,8 @@ import { readFileSync } from "node:fs";
 import { PDFDocument, StandardFonts, rgb, degrees } from "pdf-lib";
 import fontkit from "@pdf-lib/fontkit";
 import * as mupdf from "mupdf";
-import { findParagraph, replaceParagraph, wrapText } from "../src/textedit-pdf.js";
+import { findParagraph, paragraphsOn, replaceParagraph, wrapText } from "../src/textedit-pdf.js";
+import { shownOn } from "./tables.mjs";
 
 const near = (a, b, tol = 1) => Math.abs(a - b) < tol;
 
@@ -199,6 +200,25 @@ test("pushes the content below down when the paragraph grows, and leaves other c
   assert.ok(near(side[0].y, 600, 0.5) && near(side[0].x, 420), "the other column stays put");
 });
 
+test("a line or a box under a paragraph moves with it, also when there's nothing else below", async () => {
+  const drawn = [["a line", { x: 60, y: 672, width: 400, height: 1 }], ["an empty box", { x: 60, y: 590, width: 400, height: 80 }]];
+  for (const [what, shape] of drawn) {
+    const doc = await PDFDocument.create();
+    const font = await doc.embedFont(StandardFonts.Helvetica);
+    const page = doc.addPage([600, 800]);
+    ["Sign here to say that all of this is just as you", "wanted it to be, and nothing was left out."].forEach((text, i) => page.drawText(text, { x: 60, y: 700 - i * 14, size: 11, font }));
+    page.drawRectangle({ ...shape, color: rgb(0.7, 0.7, 0.7) });
+    const bytes = await doc.save();
+    const [para] = paragraphsOn(bytes, 0);
+    const topOf = (pdf) => shownOn(pdf).find(([shown]) => shown === "drawing")[2];
+
+    const longer = await replaceParagraph(bytes, para, `${para.text} ${para.text}`, { allowOverflow: false });
+    assert.ok(longer.lines > 2 && near(topOf(longer.bytes) - topOf(bytes), (longer.lines - 2) * 14, 0.5), `${what} goes ${topOf(longer.bytes) - topOf(bytes)} pt down`);
+    const shorter = await replaceParagraph(bytes, para, "Sign here.", { allowOverflow: false });
+    assert.ok(near(topOf(bytes) - topOf(shorter.bytes), 14, 0.5), `${what} goes ${topOf(bytes) - topOf(shorter.bytes)} pt up`);
+  }
+});
+
 test("pulls the content below up when the paragraph shrinks, and leaves other columns alone", async () => {
   const { bytes, nextY } = await paragraphPdf({ nextGap: 20, sideNote: true });
   const para = findParagraph(bytes, 0, [150, 678]);
@@ -229,14 +249,13 @@ test("doesn't pull content up into a figure standing beside the paragraph", asyn
   body.forEach((t, i) => page.drawText(t, { x: 72, y: 690 - i * 15, size: 12, font: helv }));
   const last = 690 - (body.length - 1) * 15;
   page.drawImage(await doc.embedPng(DOT_PNG), { x: 470, y: last - 4, width: 60, height: 40 });
-  page.drawText("Below the paragraph.", { x: 72, y: last - 30, size: 12, font: helv });
+  page.drawText("Below the paragraph, and as wide as that and the figure beside it are together.", { x: 72, y: last - 30, size: 12, font: helv });
   const bytes = await doc.save();
   const para = findParagraph(bytes, 0, [150, 678]);
 
   const result = await replaceParagraph(bytes, para, "Quire edits real PDF text.");
 
-  assert.equal(result.pulled, 0);
-  assert.ok(linesOf(result.bytes).some((l) => l.text.trim() === "Below the paragraph." && near(l.y, last - 30, 0.5)));
+  assert.ok(linesOf(result.bytes).some((l) => l.text.trim().startsWith("Below the paragraph") && near(l.y, last - 30, 2)), "it went up no further than under the figure");
 });
 
 test("a running footer stays where it is; content is pushed down only as far as the footer", async () => {
@@ -455,6 +474,36 @@ test("finds the bold and italic runs of a paragraph, even when a line starts wit
   assert.equal(para.runs.map((r) => r.text).join(""), para.text);
 });
 
+/** The paragraphs of a page with these lines, each of [text, isBold] pieces, in a column as wide as the longest. */
+async function paragraphsOf(...lines) {
+  const doc = await PDFDocument.create();
+  const [regular, bold] = await Promise.all([StandardFonts.Helvetica, StandardFonts.HelveticaBold].map((name) => doc.embedFont(name)));
+  const page = doc.addPage([600, 800]);
+  lines.forEach((pieces, i) => {
+    let x = 72;
+    for (const [text, isBold] of pieces) {
+      const font = isBold ? bold : regular;
+      page.drawText(text, { x, y: 740 - i * 15, size: 12, font });
+      x += font.widthOfTextAtSize(text, 12);
+    }
+  });
+  return paragraphsOn(await doc.save(), 0).map((p) => p.text);
+}
+
+test("a paragraph goes on where most of its next line is bold", async () => {
+  assert.deepEqual(await paragraphsOf([["This suits nearly all of the projects where the"]], [["requirements and the end product", true], [" are not"]], [["clear."]]),
+    ["This suits nearly all of the projects where the requirements and the end product are not clear."]);
+  assert.deepEqual(await paragraphsOf([["Looking at change, both the "], ["Observer and the", true]], [["Strategy and the Visitor patterns", true], [" help"]]),
+    ["Looking at change, both the Observer and the Strategy and the Visitor patterns help"]);
+});
+
+test("a bold heading as wide as the text around it is still by itself", async () => {
+  const lines = ["Text of the paragraph above that fills its line.", "Advantages of this for all the small projects", "Works well where all the requirements are clear."];
+  assert.deepEqual(await paragraphsOf([[lines[0]]], [[lines[1], true]], [[lines[2]]]), lines);
+  const [first, ...rest] = [lines[1], "Projects", " that are small have few requirements anyway"];
+  assert.deepEqual(await paragraphsOf([[first, true]], [[rest[0], true], [rest[1]]]), [first, rest.join("")]);
+});
+
 test("an edited paragraph keeps its bold and italic words in their own fonts", async () => {
   const bytes = await styledPdf();
   const para = findParagraph(bytes, 0, [100, 703]);
@@ -546,6 +595,69 @@ test("a box around a paragraph shrinks with it", async () => {
   assert.ok(isBar(colorAt(result.bytes, 62, 670)), "bar still there inside");
   const lines = linesOf(result.bytes);
   assert.ok(lines.some((l) => l.text === "After the box" && near(l.y, 570 + pulled, 0.5)), "heading moved up");
+});
+
+test("a card grows with its text, also when that's much narrower than the card; the card beside it stays", async () => {
+  const doc = await PDFDocument.create();
+  const font = await doc.embedFont(StandardFonts.Helvetica);
+  const page = doc.addPage([600, 800]);
+  const draw = (text, x, y) => page.drawText(text, { x, y, size: 12, font });
+  for (const [x, y] of [[60, 690], [310, 660]]) page.drawRectangle({ x, y, width: 230, height: 720 - y, color: rgb(0.85, 0.92, 1) });
+  draw("A short text.", 72, 700);
+  ["The card beside it", "has a few more lines", "than the first one."].forEach((t, i) => draw(t, 322, 700 - i * 15));
+  draw("Under the left card.", 60, 610);
+  draw("Under the right card.", 310, 610);
+  const bytes = await doc.save();
+  const para = findParagraph(bytes, 0, [80, 703]);
+
+  const result = await replaceParagraph(bytes, para, `${para.text}\nWith a line.\nAnd another.\nAnd more.\nAnd the last.`);
+
+  assert.ok(near(result.pushed, 60, 1), `pushed ${result.pushed}`);
+  assert.ok(isFill(colorAt(result.bytes, 280, 690 - 55)), "the card reaches down to under its text, over its whole width");
+  assert.ok(isWhite(colorAt(result.bytes, 280, 690 - 65)));
+  assert.ok(isWhite(colorAt(result.bytes, 320, 660 - 5)), "the card beside it stays as it was");
+  const yOf = (text) => linesOf(result.bytes).find((l) => l.text.startsWith(text))?.y;
+  assert.ok(near(yOf("Under the left"), 550, 1) && near(yOf("Under the right"), 610, 0.5), `${yOf("Under the left")} ${yOf("Under the right")}`);
+});
+
+test("a number in a small box beside a larger title grows without taking the title along", async () => {
+  const doc = await PDFDocument.create();
+  const font = await doc.embedFont(StandardFonts.Helvetica);
+  const page = doc.addPage([600, 800]);
+  page.drawRectangle({ x: 60, y: 692, width: 28, height: 28, color: rgb(0.85, 0.92, 1) });
+  page.drawText("2", { x: 68, y: 701, size: 14, font });
+  page.drawText("Singleton", { x: 100, y: 699, size: 20, font });
+  page.drawText("The text under the title.", { x: 60, y: 650, size: 12, font });
+  const bytes = await doc.save();
+  const para = findParagraph(bytes, 0, [71, 704]);
+
+  const result = await replaceParagraph(bytes, para, "2\nor\nso");
+
+  const yOf = (text) => linesOf(result.bytes).find((l) => l.text.startsWith(text))?.y;
+  assert.ok(near(yOf("Singleton"), 699, 0.5), `the title is at ${yOf("Singleton")}`);
+  assert.ok(result.pushed > 20 && near(yOf("The text under"), 650 - result.pushed, 0.5), `${result.pushed} ${yOf("The text under")}`);
+});
+
+test("a box on a full page grows, and what no longer fits below it runs on to a new page", async () => {
+  const doc = await PDFDocument.create();
+  const font = await doc.embedFont(StandardFonts.Helvetica);
+  const page = doc.addPage([600, 800]);
+  const draw = (text, y) => page.drawText(text, { x: 72, y, size: 12, font });
+  page.drawRectangle({ x: 60, y: 680, width: 480, height: 50, color: rgb(0.85, 0.92, 1) });
+  page.drawLine({ start: { x: 60, y: 704 }, end: { x: 66, y: 704 }, thickness: 1, color: rgb(0, 0.3, 0.6) }); // (a mark on its side)
+  draw("The box has one line.", 700);
+  for (let i = 0; i < 25; i++) draw(`Item ${i} under the box.`, 650 - i * 24);
+  const bytes = await doc.save();
+  const para = findParagraph(bytes, 0, [80, 703]);
+
+  const result = await replaceParagraph(bytes, para, `${para.text}\nNow two.\nNow three.`, { allowOverflow: false });
+
+  assert.equal(result.newPage, 1);
+  assert.ok(isFill(colorAt(result.bytes, 500, 680 - 26)), "the box reaches down to under its text");
+  assert.ok(isWhite(colorAt(result.bytes, 500, 680 - 34)));
+  const items = [linesOf(result.bytes), linesOf(result.bytes, 1)].map((lines) => lines.filter((l) => l.text.startsWith("Item")).map((l) => Number(l.text.split(" ")[1])));
+  assert.deepEqual(items.flat(), Array.from({ length: 25 }, (_, i) => i), "every item once, in order");
+  assert.ok(items[1].length > 0 && items[1].length < 4, `${items[1].length} on the new page`);
 });
 
 // ---------- underline and colour ----------

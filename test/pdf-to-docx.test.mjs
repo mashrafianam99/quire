@@ -578,3 +578,21 @@ test("form values set one per line after a colon stay separate paragraphs", asyn
   const paragraphs = [...body.matchAll(/<w:p>[\s\S]*?<\/w:p>/g)].map((m) => [...m[0].matchAll(/<w:t(?: [^>]*)?>([^<]*)<\/w:t>/g)].map((t) => t[1]).join(""));
   assert.ok(paragraphs.includes(": 123-456-7890") && paragraphs.includes(": 12 January, 2028"), paragraphs.join(" | "));
 });
+
+test("a table's see-through lines and shades are as faint in Word", async () => {
+  const doc = await PDFDocument.create();
+  const page = doc.addPage([600, 800]);
+  const font = await doc.embedFont(StandardFonts.Helvetica);
+  page.drawRectangle({ x: 60, y: 670, width: 400, height: 30, color: rgb(0, 0, 0), opacity: 0.15 });
+  for (const y of [700, 670, 640]) page.drawLine({ start: { x: 60, y }, end: { x: 460, y }, thickness: 1, color: rgb(0, 0, 0), opacity: 0.2 });
+  for (const x of [60, 260, 460]) page.drawLine({ start: { x, y: 700 }, end: { x, y: 640 }, thickness: 1, color: rgb(0, 0, 0), opacity: 0.2 });
+  ["Name", "Number", "Tea", "12"].forEach((t, i) => page.drawText(t, { x: 70 + (i % 2) * 200, y: i < 2 ? 680 : 650, size: 12, font }));
+
+  const { body } = await partsOf(await pdfToDocx(await doc.save()));
+
+  assert.match(body, /<w:shd [^>]*w:fill="d9d9d9"/i, "the header's shade");
+  assert.doesNotMatch(body, /<w:shd [^>]*w:fill="000000"/i, "no black cells");
+  const lines = [...body.matchAll(/<w:(?:top|bottom|left|right) w:val="single"[^>]*w:color="([^"]+)"/g)].map((m) => m[1].toLowerCase());
+  const own = new Set(lines.filter((c) => c !== "auto")); // (auto: the table's default, which every cell replaces)
+  assert.deepEqual([...own].sort(), ["aeaeae", "cccccc"], "on the shade, and on paper");
+});

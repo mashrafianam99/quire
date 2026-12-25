@@ -10,6 +10,7 @@
 // Things it can't fix (CMYK colours, a missing CID font…) are reported instead.
 import * as mupdf from "mupdf";
 import { Encodings } from "@pdf-lib/standard-fonts";
+import { bytesOf, inBuffer, once, openDocument } from "./mupdf-memory.js";
 
 const { PDFAnnotation } = mupdf;
 
@@ -108,8 +109,7 @@ function builtInProgram(pdf, cache, name) {
     const font = new mupdf.Font(name);
     // addSimpleFont doesn't embed the base 14; the CID route does, so take the font file from there
     const descriptor = pdf.addFont(font).get("DescendantFonts", 0, "FontDescriptor");
-    const file = pdf.addRawStream(descriptor.get("FontFile3").readRawStream(),
-      { Subtype: pdf.newName("Type1C") });
+    const file = once(descriptor.get("FontFile3").readRawStream(), (b) => pdf.addRawStream(b, { Subtype: pdf.newName("Type1C") }));
     cache.set(name, { font, file, descriptor });
   }
   return cache.get(name);
@@ -249,7 +249,7 @@ function usesCMYK(objects) {
     if (!isContent || FONT_FILES.some((k) => dict.get(k).isNumber()) || !dict.get("N").isNull()
       || nameOf(dict.get("Type")) === "Metadata") continue;
     let text;
-    try { text = obj.readStream().asString(); } catch { continue; } // an unreadable stream paints nothing
+    try { text = once(obj.readStream(), (b) => b.asString()); } catch { continue; } // an unreadable stream paints nothing
     if (CMYK_OPERATOR.test(text)) return true;
   }
   return false;
@@ -314,15 +314,14 @@ function writeMetadata(pdf, now) {
   const dict = pdf.newDictionary();
   for (const [key, v] of Object.entries(info)) dict.put(key, pdf.newString(v instanceof Date ? pdfDate(v) : v));
   trailer.put("Info", pdf.addObject(dict));
-  trailer.get("Root").put("Metadata", pdf.addStream(new TextEncoder().encode(xmpPacket(info)),
-    { Type: pdf.newName("Metadata"), Subtype: pdf.newName("XML") }));
+  trailer.get("Root").put("Metadata", inBuffer(xmpPacket(info), (b) => pdf.addStream(b, { Type: pdf.newName("Metadata"), Subtype: pdf.newName("XML") })));
 }
 
 // ---------- clean-up ----------
 
 /** Remove forbidden actions, transfer functions and image extras from a dictionary and the ones inside it. */
 function cleanDict(dict) {
-  dict.delete("AA");
+  dict.delete("AA"); // on every dictionary, with or without one: MuPDF.js saves a stream that was only resolve()d without its data
   for (const key of ["A", "OpenAction", "Next"]) {
     const action = dict.get(key);
     if (action.isDictionary() && FORBIDDEN_ACTIONS.has(nameOf(action.get("S")))) dict.delete(key);
@@ -395,7 +394,7 @@ function cleanAnnotations(pdf) {
  * `now` is the modification date written into the file.
  */
 export function toPdfA(bytes, now = new Date()) {
-  const doc = mupdf.Document.openDocument(bytes, "application/pdf");
+  const doc = openDocument(bytes);
   try {
     return convert(doc.asPDF(), now);
   } finally {
@@ -419,13 +418,12 @@ function convert(pdf, now) {
   pdf.getTrailer().get("Root").put("OutputIntents", [pdf.addObject({
     Type: pdf.newName("OutputIntent"), S: pdf.newName("GTS_PDFA1"),
     OutputConditionIdentifier: pdf.newString("sRGB IEC61966-2.1"), Info: pdf.newString("sRGB IEC61966-2.1"),
-    DestOutputProfile: pdf.addStream(srgbProfile(), { N: 3 }),
+    DestOutputProfile: inBuffer(srgbProfile(), (b) => pdf.addStream(b, { N: 3 })),
   })]);
   writeMetadata(pdf, now);
   if (!pdf.getTrailer().get("ID").isArray()) {
     const id = pdf.newByteString(crypto.getRandomValues(new Uint8Array(16)));
     pdf.getTrailer().put("ID", [id, id]);
   }
-  // .slice(): the buffer is a view of MuPDF's memory, which moves when it grows
-  return { bytes: pdf.saveToBuffer(SAVE_OPTIONS).asUint8Array().slice(), replacedFonts: replaced };
+  return { bytes: bytesOf(pdf.saveToBuffer(SAVE_OPTIONS)), replacedFonts: replaced };
 }

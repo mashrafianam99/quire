@@ -86,6 +86,18 @@ test("shrinks big images, keeps text, masks and small images, and the picture th
   });
 });
 
+test("every page looks the same afterwards, also where pictures have transparency", async () => {
+  const original = await samplePdf();
+  const pixels = (bytes, page) => withDoc(bytes, (doc) => doc.loadPage(page).toPixmap(mupdf.Matrix.scale(0.25, 0.25), mupdf.ColorSpace.DeviceRGB, false).getPixels().slice());
+  const { bytes } = compressPdf(original);
+  for (const page of [0, 1, 2]) {
+    const [was, is] = [pixels(original, page), pixels(bytes, page)];
+    assert.ok(was.some((v) => v < 100), "there is a picture on it");
+    const apart = was.reduce((sum, v, i) => sum + Math.abs(v - is[i]), 0) / was.length;
+    assert.ok(apart < 1, `page ${page + 1} differs by ${apart.toFixed(2)} of 255`);
+  }
+});
+
 test("never returns a bigger file", async () => {
   const once = compressPdf(await samplePdf());
   const twice = compressPdf(once.bytes);

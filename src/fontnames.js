@@ -24,6 +24,10 @@ export const familyOf = (name) => name.replace(/[-,].*$/, "").replace(/(PSMT|PS|
 export const BANGLA_FAMILY = "NotoSansBengali";
 export const BANGLA_LETTER = /[\u0980-\u09ff]/;
 
+/** A letter the PDF has no text for is read as the private-use character that's its code in its font further on, so it can be shown and written as it was. */
+export const UNNAMED = 0xf0000;
+export const UNNAMED_LETTER = /[\u{f0000}-\u{fffff}]/u;
+
 /** Families every PDF reader has, offered beside the document's own. */
 export const STANDARD_FAMILIES = ["Helvetica", "Times", "Courier"];
 

@@ -58,6 +58,9 @@ test("list markers are read and counted on", () => {
   assert.equal(labelFor(markerOf("b) x"), 3), "c)");
   assert.equal(labelFor(markerOf("III. x"), 4), "IV.");
   assert.equal(labelFor(markerOf("• x"), 4), "•");
+  assert.deepEqual([markerOf("(3) Third"), markerOf("(e)  x"), markerOf("(IV) four"), markerOf("(see) it"), markerOf("(2026) x")].map((m) => m && [m.kind, m.value, m.length]),
+    [["number", 3, 4], ["letter", 5, 5], ["roman", 4, 5], null, null]);
+  assert.deepEqual([labelFor(markerOf("(b) x"), 3), labelFor(markerOf("(9) x"), 10), labelFor(markerOf("(iii) x"), 4)], ["(c)", "(10)", "(iv)"]);
   assert.deepEqual(relabel([{ text: "1", style: 0 }, { text: "0. Ten", style: 1 }], "11."), [{ text: "11.", style: 0 }, { text: " Ten", style: 1 }]);
 });
 
@@ -77,6 +80,21 @@ test("a new list item starts where the others do, and what's below moves down", 
   near(lines[5].left, 72);
   near(lines[5].chars.find((c) => c.c === "T").x, 90);
   near(lines[6].y - lines[5].y, 38); // the gap after the list stays
+});
+
+test("an item marked in brackets has its text hanging, and text that goes on with a number in brackets stays one", async () => {
+  const hung = (label, lines, y) => lines.map((text, i) => [i ? text : `${label} ${text}`, i ? 88.67 : 72, y - i * 14]);
+  const bytes = await page([["Answer all of these questions in the space that is left on this page, in your own words:", 72, 740], ["Which of them is it, and why is that so?", 72, 726],
+    ...hung("(a)", ["Say what this is, in as many words as it takes to fill the whole width of the page,", "and why."], 700), ...hung("(b)", ["Say what that is."], 660),
+    ["When that is put into the first of them it comes out just as well as it did before, so with", 72, 600], ["(3) it follows that both are the same.", 72, 586]]);
+  const paras = paragraphsOn(bytes, 0);
+  const starting = (text) => paras.find((p) => p.text.startsWith(text));
+  assert.deepEqual([starting("(a)").lineCount, starting("(b)").lineCount, starting("When").lineCount], [2, 1, 2]);
+  assert.equal(findParagraph(bytes, 0, [120, 588]).lineCount, 2, "also when that line is clicked");
+  const { bytes: longer } = await replaceParagraph(bytes, starting("(b)"), "(b) Say what that is, and then say it again in as many words as it takes to fill one line and more.", { allowOverflow: false });
+  const now = read(longer).lines;
+  const second = now[now.findIndex((l) => l.text.startsWith("(b)")) + 1];
+  near(second.left, now.find((l) => l.text.startsWith("(b)")).chars[4].x);
 });
 
 test("deleting an item closes the gap and the later numbers count back, over the page's end too", async () => {

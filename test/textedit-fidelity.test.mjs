@@ -6,7 +6,7 @@ import { PDFDocument, PDFName, StandardFonts, degrees, rgb } from "pdf-lib";
 import fontkit from "@pdf-lib/fontkit";
 import * as mupdf from "mupdf";
 import { findParagraph, replaceParagraph } from "../src/textedit-pdf.js";
-import { codesInCMap } from "../src/textedit-fonts.js";
+import { codesInCMap } from "../src/tounicode.js";
 import { inkChange, look } from "../scripts/edit-score.mjs";
 
 const near = (a, b, tol = 0.5) => assert.ok(Math.abs(a - b) <= tol, `${a} is within ${tol} of ${b}`);

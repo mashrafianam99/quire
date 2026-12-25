@@ -3,6 +3,7 @@
 // and shading the page draws; rules under or over text; and the header/footer lines that repeat
 // on every page. Coordinates are MuPDF page space: points, origin top-left, y down.
 import * as mupdf from "mupdf";
+import { freeing, listen, once, openDocument } from "./mupdf-memory.js";
 
 const { Matrix } = mupdf;
 
@@ -12,7 +13,8 @@ const OPAQUE = 0.99; // a fill at least this opaque hides what was drawn before 
 const CHECK_MIN = 6; // pt; a stroked square this big (up to CHECK_MAX) may be a form checkbox
 const CHECK_MAX = 20;
 const CHECK_ASPECT = 1.35; // its longer side at most this many times its shorter
-const NEAR = 2; // pt; lines this close count as the same grid line
+const NEAR = 2; // pt; places this close count as the same
+export const DOUBLE = 3; // pt; lines this close are one grid line, a double one
 const BAND = 0.08; // the top/bottom share of a page where running headers and footers live
 
 const apply = ([a, b, c, d, e, f], [x, y]) => [x * a + y * c + e, x * b + y * d + f];
@@ -72,7 +74,7 @@ const axisRect = (path) => {
  * curved (arrows, circles, connectors: the marks of a diagram), from its drawing commands. */
 function vectorsOf(page) {
   const segments = []; // {dir: "h"|"v", at, from, to, width, color, dash?: "dot"|"dash"}
-  const boxes = []; // {rect, color}
+  const boxes = []; // {rect, color, soft: drawn through a soft mask}
   const squares = []; // small stroked squares (checkbox candidates): {rect, segments}
   const shapes = []; // bounding boxes of slanted/curved subpaths
   const asLine = ([x0, y0, x1, y1], color) => {
@@ -88,8 +90,11 @@ function vectorsOf(page) {
     const r = [Math.max(a, x0), Math.max(b, y0), Math.min(c, x1), Math.min(d, y1)];
     return r[0] <= r[2] && r[1] <= r[3] ? r : null;
   };
-  const pushClip = (bounds) => clips.push(bounds ? (cut(bounds) ?? [0, 0, 0, 0]) : clip());
+  const nowhere = [1, 1, 0, 0];
+  const pushClip = (bounds) => clips.push(bounds ? (cut(bounds) ?? nowhere) : clip());
+  const masks = []; // the soft masks things are drawn through, as how many clips there are with each: a box's shadow has no edges, so it's no line
   const addSegment = (s, into = segments) => {
+    if (masks.length) return;
     const [x0, y0, x1, y1] = clip();
     const [lo, hi] = s.dir === "h" ? [x0, x1] : [y0, y1];
     const [across0, across1] = s.dir === "h" ? [y0, y1] : [x0, x1];
@@ -109,22 +114,32 @@ function vectorsOf(page) {
     const [w, h] = [r[2] - r[0], r[3] - r[1]];
     return Math.min(w, h) >= CHECK_MIN && Math.max(w, h) <= CHECK_MAX && Math.max(w, h) <= Math.min(w, h) * CHECK_ASPECT;
   };
-  const device = new mupdf.Device({
+  /** The colour that `color` shows as at `rect`, drawn see-through: mixed with the box it's on, or with white paper. */
+  // shortcut: a picture or a shading under it counts as white too, look at the page's pixels when that matters
+  const seenAs = (color, alpha, [x0, y0, x1, y1]) => {
+    if (alpha >= OPAQUE) return color;
+    const under = boxes.findLast(({ rect: [a, b, c, d], soft }) => !soft && a <= x0 + EPS && b <= y0 + EPS && c >= x1 - EPS && d >= y1 - EPS)?.color ?? "#ffffff";
+    const [top, back] = [color, under].map((hex) => [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16) / 255));
+    return hexOf(top.map((v, i) => v * alpha + back[i] * (1 - alpha)));
+  };
+  listen({
     fillPath(path, evenOdd, ctm, colorspace, color, alpha) {
       if (alpha < 0.1) return;
       const c = colorOf(colorspace, color);
+      const shadeAt = (rect) => (c === "#ffffff" ? c : seenAs(c, alpha, rect)); // (white is no shade, on any page)
       for (const pts of subpaths(path, ctm)) {
         if (slanted(pts)) {
           const bbox = cut(boundsOf(pts));
-          if (bbox) shapes.push({ bbox, closed: true, fill: c }); // filling closes every subpath
+          if (bbox) shapes.push({ bbox, closed: true, fill: shadeAt(bbox) }); // filling closes every subpath
         }
         const rect = axisRect(pts) && cut(axisRect(pts));
         if (!rect) continue;
-        const line = asLine(rect, c);
-        if (line) segments.push(line);
-        else {
-          if (alpha >= OPAQUE) hide(rect);
-          boxes.push({ rect, color: c });
+        const line = asLine(rect, seenAs(c, alpha, rect));
+        const soft = masks.length > 0;
+        if (line && !soft) segments.push(line);
+        else if (!line) {
+          if (alpha >= OPAQUE && !soft) hide(rect);
+          boxes.push({ rect, color: shadeAt(rect), soft });
         }
       }
     },
@@ -146,10 +161,11 @@ function vectorsOf(page) {
         for (let i = 1; i < pts.length; i++) {
           const [p, q] = [pts[i - 1], pts[i]];
           if (!p || !q) continue;
+          const seen = seenAs(c, alpha, [Math.min(p[0], q[0]), Math.min(p[1], q[1]), Math.max(p[0], q[0]), Math.max(p[1], q[1])]);
           if (Math.abs(p[1] - q[1]) < 0.5 && Math.abs(p[0] - q[0]) > 1) {
-            addSegment({ dir: "h", at: p[1], from: Math.min(p[0], q[0]), to: Math.max(p[0], q[0]), width, color: c, dash }, into);
+            addSegment({ dir: "h", at: p[1], from: Math.min(p[0], q[0]), to: Math.max(p[0], q[0]), width, color: seen, dash }, into);
           } else if (Math.abs(p[0] - q[0]) < 0.5 && Math.abs(p[1] - q[1]) > 1) {
-            addSegment({ dir: "v", at: p[0], from: Math.min(p[1], q[1]), to: Math.max(p[1], q[1]), width, color: c, dash }, into);
+            addSegment({ dir: "v", at: p[0], from: Math.min(p[1], q[1]), to: Math.max(p[1], q[1]), width, color: seen, dash }, into);
           }
         }
       }
@@ -159,11 +175,10 @@ function vectorsOf(page) {
     clipText() { pushClip(null); }, // shortcut: text clips keep the current area
     clipStrokeText() { pushClip(null); },
     clipImageMask() { pushClip(null); },
-    endMask() { pushClip(null); }, // a soft mask is popped like a clip
-    popClip() { if (clips.length > 1) clips.pop(); },
-  });
-  page.run(device, Matrix.identity);
-  device.close();
+    beginMask() { clips.push(nowhere); }, // what it's made of doesn't show itself
+    endMask() { clips.pop(); pushClip(null); masks.push(clips.length); }, // popped like a clip
+    popClip() { if (masks.at(-1) === clips.length) masks.pop(); if (clips.length > 1) clips.pop(); },
+  }, (device) => page.run(device, Matrix.identity));
   return { segments, boxes, shapes, squares };
 }
 
@@ -250,27 +265,23 @@ const DEVICE_CALLS = ["fillPath", "strokePath", "clipPath", "clipStrokePath", "f
 function picture(page, [x0, y0, x1, y1], { withText = true } = {}) {
   const s = FIGURE_DPI_SCALE;
   const box = [Math.floor(x0 * s), Math.floor(y0 * s), Math.ceil(x1 * s), Math.ceil(y1 * s)];
-  const pix = new mupdf.Pixmap(mupdf.ColorSpace.DeviceRGB, box, false);
-  pix.clear(255);
-  const draw = new mupdf.DrawDevice(Matrix.scale(s, s), pix);
-  // every drawing call goes on to the draw device, except text when it's left out
-  const forward = Object.fromEntries(DEVICE_CALLS.filter((name) => !TEXT_CALLS.has(name))
-    .map((name) => [name, (...args) => draw[name](...args)]));
-  // mupdf.js 1.28 hands a JS device a Shade it holds no reference to; once garbage collected, its
-  // finalizer would free the page's shading a second time and corrupt the heap. Leave it to MuPDF.
-  forward.fillShade = (shade, ...rest) => { mupdf.Shade._finalizer?.unregister(shade); draw.fillShade(shade, ...rest); };
-  // an alpha mask comes with no colour space and no backdrop colour, which DrawDevice won't take
-  forward.beginMask = (area, luminosity, colorspace, color) => {
-    const cs = colorspace?.pointer ? colorspace : mupdf.ColorSpace.DeviceGray;
-    draw.beginMask(area, luminosity, cs, color.length ? color : Array(cs.getNumberOfComponents()).fill(0));
-  };
-  const device = withText ? draw : new mupdf.Device(forward);
-  page.run(device, Matrix.identity);
-  device.close();
-  if (device !== draw) draw.close();
-  const png = pix.asPNG();
-  pix.destroy(); // MuPDF's memory never shrinks: free each picture as soon as it's encoded
-  return { bbox: [x0, y0, x1, y1], data: png, type: "png", figure: true, background: !withText };
+  const data = once(new mupdf.Pixmap(mupdf.ColorSpace.DeviceRGB, box, false), (pix) => {
+    pix.clear(255);
+    once(new mupdf.DrawDevice(Matrix.scale(s, s), pix), (draw) => {
+      // every drawing call goes on to the draw device, except text when it's left out
+      const forward = Object.fromEntries(DEVICE_CALLS.filter((name) => !TEXT_CALLS.has(name))
+        .map((name) => [name, (...args) => draw[name](...args)]));
+      // an alpha mask comes with no colour space and no backdrop colour, which DrawDevice won't take
+      forward.beginMask = (area, luminosity, colorspace, color) => {
+        const cs = colorspace?.pointer ? colorspace : mupdf.ColorSpace.DeviceGray;
+        draw.beginMask(area, luminosity, cs, color.length ? color : Array(cs.getNumberOfComponents()).fill(0));
+      };
+      if (withText) page.run(draw, Matrix.identity); else listen(forward, (device) => page.run(device, Matrix.identity));
+      draw.close();
+    });
+    return pix.asPNG();
+  });
+  return { bbox: [x0, y0, x1, y1], data, type: "png", figure: true, background: !withText };
 }
 
 /** Font facts from MuPDF's font object and its name ("ABCDEF+Carlito-BoldItalic" -> Carlito). */
@@ -303,8 +314,7 @@ function contentOf(page) {
   const images = [];
   let block = -1;
   let line = null;
-  const text = page.toStructuredText("preserve-images,preserve-whitespace");
-  text.walk({
+  once(page.toStructuredText("preserve-images,preserve-whitespace"), (text) => text.walk(freeing({
     onImageBlock(bbox, transform, image) {
       if (!visible(bbox)) return;
       try {
@@ -312,7 +322,7 @@ function contentOf(page) {
         const n = decoded.getColorSpace()?.getNumberOfComponents();
         const pix = n && n !== 1 && n !== 3 ? decoded.convertToColorSpace(mupdf.ColorSpace.DeviceRGB, true) : decoded;
         images.push({ bbox: [...bbox], ...encoded(pix) });
-        // a scanned page's picture is tens of MB decoded, and MuPDF's memory never shrinks
+        // a scanned page's picture is tens of MB decoded
         for (const p of new Set([decoded, pix])) p.destroy();
       } catch {
         // a picture MuPDF can't decode is left out rather than failing the whole conversion
@@ -327,8 +337,7 @@ function contentOf(page) {
     endLine() {
       if (line.chars.some((ch) => ch.c.trim())) lines.push({ ...line, text: line.chars.map((ch) => ch.c).join("") });
     },
-  });
-  text.destroy();
+  })));
   return { lines, images };
 }
 
@@ -391,13 +400,14 @@ function checksOf(squares, lines) {
 
 // ---------- tables ----------
 
-function cluster(values) {
+/** Values this close to the next one as one: the middle of each group. */
+function cluster(values, slack = NEAR) {
   const out = [];
   for (const v of [...values].sort((a, b) => a - b)) {
-    if (out.length && v - out.at(-1).at(-1) <= NEAR) out.at(-1).push(v);
+    if (out.length && v - out.at(-1).at(-1) <= slack) out.at(-1).push(v);
     else out.push([v]);
   }
-  return out.map((g) => g.reduce((a, b) => a + b, 0) / g.length);
+  return out.map((g) => (g[0] + g.at(-1)) / 2);
 }
 
 const CORNER = 8; // pt; the straight sides of a rounded frame stop this short of each other
@@ -437,8 +447,8 @@ function tablesOf(segments, boxes) {
     const hs = group.filter((s) => s.dir === "h");
     const vs = group.filter((s) => s.dir === "v");
     if (hs.length < 2 || vs.length < 2) continue;
-    const outer = cluster(vs.map((s) => s.at));
-    const ys = cluster(hs.map((s) => s.at));
+    const outer = cluster(vs.map((s) => s.at), DOUBLE);
+    const ys = cluster(hs.map((s) => s.at), DOUBLE);
     if (outer.length < 2 || ys.length < 2) continue;
     // a table the page cuts off (it goes on over the page) has sides running past its last row line
     const sides = [vs.filter((s) => Math.abs(s.at - outer[0]) <= NEAR), vs.filter((s) => Math.abs(s.at - outer.at(-1)) <= NEAR)];
@@ -505,6 +515,8 @@ function tablesOf(segments, boxes) {
 const RULED_MIN_WIDTH = 100; // pt; row lines/bars narrower than this don't make a table
 const RULED_EDGE_SLACK = 10; // pt; a rounded outer border starts its straight part a little inside
 const RULED_MAX_ROW = 120; // pt; a taller gap between row lines ends the table
+const RULED_MAX_BODY = 360; // pt; the same under a table's header, when only the table's end has a line again
+const COLUMNS_FULL = 0.75; // text side by side that takes more of the width than this is columns of text, not cells
 const ROW_MIN = 4; // pt; edges closer than this bound no row
 
 /**
@@ -530,25 +542,41 @@ const DOTS_MIN = 10; // fewer dots in a row aren't a line
  * shortcut: horizontal only; dotted column lines are rare. */
 function dottedLines(segments) {
   const dots = segments.filter((s) => s.to - s.from <= DOT)
-    .map((s) => ({ ...s, x: s.dir === "h" ? (s.from + s.to) / 2 : s.at, y: s.dir === "h" ? s.at : (s.from + s.to) / 2 }))
-    .sort((a, b) => a.y - b.y || a.x - b.x);
+    .map((s) => (s.dir === "h" ? { ...s, x0: s.from, x1: s.to, y: s.at } : { ...s, x0: s.at - s.width / 2, x1: s.at + s.width / 2, y: (s.from + s.to) / 2 }))
+    .sort((a, b) => a.y - b.y || a.x0 - b.x0);
   const runs = [];
   for (const d of dots) {
-    const run = runs.find((r) => Math.abs(r.y - d.y) <= 0.5 && d.x - r.to <= DOT * 2);
-    if (run) { run.to = d.x; run.n++; } else runs.push({ y: d.y, from: d.x, to: d.x, n: 1, dot: d });
+    const run = runs.find((r) => Math.abs(r.y - d.y) <= 0.5 && d.x1 - r.to <= DOT * 2);
+    if (run) { run.to = d.x1; run.n++; } else runs.push({ y: d.y, from: d.x0, to: d.x1, n: 1, dot: d });
   }
   return runs.filter((r) => r.n >= DOTS_MIN)
     .map((r) => ({ dir: "h", at: r.y, from: r.from, to: r.to, width: r.dot.width, color: r.dot.color, dash: "dot" }));
 }
 
+/** Whether what's between the last of these edges and `y` is a table's body without lines between its rows: right above it is
+ * a header with text side by side, and the lines of the body keep to the header's columns (but for the few that are read as one with the next cell's). */
+function isUnderHeader({ from, to, edges }, y, lines) {
+  if (edges.length < 2 || y - edges.at(-1).at > RULED_MAX_BODY) return false;
+  const between = (y0, y1) => lines.map((l) => l.bbox).filter((b) => b[0] >= from - NEAR && b[2] <= to + NEAR && center(b)[1] > y0 && center(b)[1] < y1);
+  const columns = [];
+  for (const [x0, , x1] of between(edges.at(-2).at, edges.at(-1).at).sort((a, b) => a[0] - b[0])) {
+    if (columns.length && x0 < columns.at(-1)[1]) columns.at(-1)[1] = Math.max(columns.at(-1)[1], x1); else columns.push([x0, x1]);
+  }
+  const body = between(edges.at(-1).at, y);
+  const columnsOf = (b) => columns.filter(([x0, x1]) => b[0] < x1 && b[2] > x0);
+  const wide = body.reduce((sum, b) => sum + b[2] - b[0], 0) / cluster(body.map((b) => b[3])).length;
+  return columns.filter((c) => body.some((b) => columnsOf(b).includes(c))).length >= 2 && body.filter((b) => columnsOf(b).length > 1).length <= body.length / 4 && wide < (to - from) * COLUMNS_FULL;
+}
+
 const UNDERLINE_GAP = 5; // pt; text ending this close above a line is underlined by it
 
 /** Lines a ruled table's rows hang under (an underlined list): the text just above its first line,
- * a line at a time upwards, is its first row. Returns that row's top, or null. */
+ * a line at a time upwards, is its first row. Returns that row's top, or null. (Others of its rows may be empty.) */
 function firstRowTop(ys, x0, x1, lines) {
   const across = lines.filter((l) => l.bbox[0] >= x0 - NEAR && l.bbox[2] <= x1 + NEAR);
   const under = (y) => across.filter((l) => y - l.bbox[3] >= 0 && y - l.bbox[3] <= UNDERLINE_GAP);
-  if (!ys.every((y) => under(y).length)) return null;
+  const isEmpty = (y, i) => i > 0 && !across.some((l) => center(l.bbox)[1] > ys[i - 1] && center(l.bbox)[1] < y);
+  if (!under(ys[0]).length || !ys.every((y, i) => under(y).length || isEmpty(y, i)) || ys.filter(isEmpty).length > ys.length - 2) return null;
   let row = under(ys[0]);
   for (let more = row; more.length;) {
     const top = Math.min(...row.map((l) => l.bbox[1]));
@@ -563,7 +591,7 @@ function ruledTablesOf(segments, boxes, lines) {
   // (a bar no wider than an accent bar is a frame's side, not a row)
   const rows = boxes.filter((b) => b.color !== "#ffffff" && b.rect[3] - b.rect[1] < RULED_MAX_ROW && b.rect[2] - b.rect[0] > BAR);
   const edges = joinPieces([
-    ...[...segments, ...dottedLines(segments)].filter((s) => s.dir === "h").map((s) => ({ at: s.at, from: s.from, to: s.to, line: s })),
+    ...[...segments.filter((s) => s.to - s.from > DOT), ...dottedLines(segments)].filter((s) => s.dir === "h").map((s) => ({ at: s.at, from: s.from, to: s.to, line: s })),
     ...rows.flatMap((b) => [{ at: b.rect[1], from: b.rect[0], to: b.rect[2] }, { at: b.rect[3], from: b.rect[0], to: b.rect[2] }]),
   ]).filter((e) => e.to - e.from >= RULED_MIN_WIDTH).sort((a, b) => a.at - b.at);
   // runs of edges with the same left and right ends, stacked without big gaps
@@ -572,8 +600,8 @@ function ruledTablesOf(segments, boxes, lines) {
   const across = (x, e) => edges.some((o) => o.at > x.edges.at(-1).at + NEAR && o.at < e.at - NEAR
     && o.from <= x.from + RULED_EDGE_SLACK && o.to >= x.to - RULED_EDGE_SLACK && o.to - o.from > x.to - x.from + RULED_EDGE_SLACK);
   for (const e of edges) {
-    const g = stacks.find((x) => Math.abs(x.from - e.from) <= RULED_EDGE_SLACK && Math.abs(x.to - e.to) <= RULED_EDGE_SLACK && e.at - x.edges.at(-1).at <= RULED_MAX_ROW
-      && !across(x, e));
+    const g = stacks.find((x) => Math.abs(x.from - e.from) <= RULED_EDGE_SLACK && Math.abs(x.to - e.to) <= RULED_EDGE_SLACK
+      && (e.at - x.edges.at(-1).at <= RULED_MAX_ROW || isUnderHeader(x, e.at, lines)) && !across(x, e));
     if (g) g.edges.push(e); else stacks.push({ from: e.from, to: e.to, edges: [e] });
   }
   // stacks side by side on the same rows (a two-column list) are one table
@@ -651,7 +679,9 @@ const RULED_HEADING = 1.1; // a line this much bigger than a ruled table's usual
 function untilHeading(table, lines) {
   const sizeOf = (l) => Math.max(...l.chars.map((c) => c.size));
   const held = lines.filter((l) => inside(table.bbox, center(l.bbox)));
-  const sizes = held.map(sizeOf).sort((a, b) => a - b);
+  // (by row: a header in small letters doesn't count for more when it has more lines)
+  const sizes = table.ys.slice(1).map((y, r) => Math.max(0, ...held.filter((l) => center(l.bbox)[1] > table.ys[r] && center(l.bbox)[1] <= y).map(sizeOf)))
+    .filter(Boolean).sort((a, b) => a - b);
   const usual = sizes[Math.floor(sizes.length / 2)];
   const big = held.filter((l) => sizeOf(l) > usual * RULED_HEADING).map((l) => center(l.bbox)[1]);
   const cut = table.ys.findIndex((y, r) => r < table.ys.length - 1 && big.some((cy) => cy >= y && cy <= table.ys[r + 1]));
@@ -660,6 +690,21 @@ function untilHeading(table, lines) {
   const bottom = table.ys[cut];
   return { ...table, ys: table.ys.slice(0, cut + 1), bbox: [table.bbox[0], table.bbox[1], table.bbox[2], bottom],
     cells: table.cells.filter((c) => c.row < cut), segments: table.segments.filter((s) => s.at <= bottom + NEAR) };
+}
+
+/** The page's tables: those with lines around their cells (`grids`) and those with only lines between their rows (`ruled`);
+ * `single`: boxes drawn around something else. */
+function findTables(segments, allBoxes, lines) {
+  const boxes = allBoxes.filter((b) => !b.soft);
+  // a one-cell "grid" is just a box drawn around something; look for tables inside it first
+  const allGrids = tablesOf(segments, boxes);
+  const grids = allGrids.filter((t) => t.cells.length > 1);
+  const inGrid = (b) => grids.some((t) => inside(t.bbox, center(b)));
+  const gridSegments = new Set(grids.flatMap((t) => t.segments));
+  const ruled = ruledTablesOf(segments.filter((s) => !gridSegments.has(s)), boxes.filter((b) => !inGrid(b.rect)),
+    lines.filter((l) => !inGrid(l.bbox))).map((t) => untilHeading(t, lines)).filter(Boolean);
+  const holdsTable = (box) => [...grids, ...ruled].some((t) => inside(box.bbox, center(t.bbox)));
+  return { grids, ruled, single: allGrids.filter((t) => t.cells.length === 1 && !holdsTable(t)) };
 }
 
 const center = (b) => [(b[0] + b[2]) / 2, (b[1] + b[3]) / 2];
@@ -870,6 +915,26 @@ function bandsOf(pages) {
   return bands;
 }
 
+const MAX_MARKS = 4000; // lines and boxes: a page with more is a drawing or a chart, and comparing them all takes too long
+
+/**
+ * The tables of one page whose lines of text are `lines` ({bbox, vertical, chars: [{c, x0, x1, baseline, size}]}, page space):
+ * {bbox, xs, ys, cells: [{row, col, rowSpan, colSpan, rect}], segments}. Diagrams aren't tables.
+ */
+export function tablesOn(page, lines) {
+  const vectors = vectorsOf(page);
+  if (vectors.segments.length + vectors.boxes.length + vectors.squares.length > MAX_MARKS) return [];
+  const [x0, y0, x1, y1] = page.getBounds();
+  const pageArea = (x1 - x0) * (y1 - y0);
+  const shown = lines.filter((l) => l.chars.some((c) => c.c.trim()));
+  vectors.segments.push(...checksOf(vectors.squares, shown).rest.flatMap((sq) => sq.segments));
+  const diagrams = figuresOf(vectors, shown, pageArea).filter((f) => areaOf(f) <= pageArea * BACKGROUND_SHARE);
+  const isFree = (b) => !diagrams.some((f) => inside(f, center(b)));
+  const segments = vectors.segments.filter((s) => isFree(s.dir === "h" ? [s.from, s.at, s.to, s.at] : [s.at, s.from, s.at, s.to]));
+  const { grids, ruled } = findTables(segments, vectors.boxes.filter((b) => isFree(b.rect)), shown.filter((l) => isFree(l.bbox)));
+  return [...grids, ...ruled];
+}
+
 /**
  * @param {Uint8Array} bytes
  * @returns {{pages: {width: number, height: number, lines: object[], images: object[], tables: object[], rules: object[]}[],
@@ -879,7 +944,7 @@ function bandsOf(pages) {
  *   lines are {bbox, block, text, chars: [{c, font: {family, bold, italic, mono, serif}, size, color, x0, x1, baseline, bg?, badge?}]}
  */
 export function analyzePdf(bytes) {
-  const doc = mupdf.Document.openDocument(bytes, "application/pdf");
+  const doc = openDocument(bytes);
   try {
     if (doc.needsPassword()) throw new Error("Quire can't convert password-protected PDFs yet.");
     const pages = [];
@@ -912,15 +977,8 @@ export function analyzePdf(bytes) {
       const inFigure = inAnyFigure;
       const segments = vectors.segments.filter((s) => !inFigure(s.dir === "h" ? [s.from, s.at, s.to, s.at] : [s.at, s.from, s.at, s.to]));
       const boxes = vectors.boxes.filter((b) => !inFigure(b.rect));
-      // a one-cell "grid" is just a box drawn around something; look for tables inside it first
-      const allGrids = tablesOf(segments, boxes);
-      const grids = allGrids.filter((t) => t.cells.length > 1);
-      const inGrid = (b) => grids.some((t) => inside(t.bbox, center(b)));
-      const gridSegments = new Set(grids.flatMap((t) => t.segments));
-      const ruled = ruledTablesOf(segments.filter((s) => !gridSegments.has(s)), boxes.filter((b) => !inGrid(b.rect)),
-        lines.filter((l) => !inGrid(l.bbox))).map((t) => untilHeading(t, lines)).filter(Boolean);
-      const holdsTable = (box) => [...grids, ...ruled].some((t) => inside(box.bbox, center(t.bbox)));
-      let tables = [...grids, ...ruled, ...allGrids.filter((t) => t.cells.length === 1 && !holdsTable(t))];
+      const { grids, ruled, single } = findTables(segments, boxes, lines);
+      let tables = [...grids, ...ruled, ...single];
       const cellAt = (b) => {
         const p = center(b);
         return tables.find((t) => inside(t.bbox, p))?.cells.find((c) => inside(c.rect, p));

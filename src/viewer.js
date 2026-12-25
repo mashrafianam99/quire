@@ -111,13 +111,24 @@ export function createViewer(container, { askPassword }) {
     // every document opens at 100%; on a phone at the screen's width (100% would cut the lines off)
     viewer.currentScaleValue = restoreView?.scale
       ?? (document.documentElement.classList.contains("android") ? "page-width" : "1");
-    if (restoreView) viewer.currentPageNumber = Math.min(restoreView.page, viewer.pagesCount);
+    if (restoreView) {
+      viewer.currentPageNumber = Math.min(restoreView.page, viewer.pagesCount);
+      const [was, now] = [restoreView.place, placeOnPage()];
+      if (was && now) container.scrollBy((was.x - now.x) * viewer.currentScale, (was.y - now.y) * viewer.currentScale);
+    }
     restoreView = null;
   });
 
-  const currentView = () => ({ scale: viewer.currentScaleValue, page: viewer.currentPageNumber });
+  /** Where the view starts on the current page, in px at 100%; null while that's loading or hidden. (Until a page has loaded it has the first one's size.) */
+  const placeOnPage = () => {
+    const page = viewer.getPageView(viewer.currentPageNumber - 1)?.div.getBoundingClientRect();
+    if (!page?.width) return null;
+    const view = container.getBoundingClientRect();
+    return { x: (view.left - page.left) / viewer.currentScale, y: (view.top - page.top) / viewer.currentScale };
+  };
+  const currentView = () => ({ scale: viewer.currentScaleValue, page: viewer.currentPageNumber, place: placeOnPage() });
 
-  /** `keepView` keeps the current page and zoom; `view` ({ scale, page }) restores a saved one. */
+  /** `keepView` keeps the zoom and the place on the page; `view` (from `view` below) restores a saved one. */
   async function open(bytes, { keepView = false, view = null } = {}) {
     let cancelled = false;
     const task = loadPdf(bytes);
@@ -142,6 +153,8 @@ export function createViewer(container, { askPassword }) {
     viewer.setDocument(next);
     linkService.setDocument(next);
     await prev?.loadingTask.destroy();
+    // until then pageView() has nothing to give; a file whose first page can't be read only rejects the other
+    await Promise.race([viewer.firstPagePromise, viewer.pagesPromise.catch(() => {})]);
     return next;
   }
 
@@ -199,7 +212,7 @@ export function createViewer(container, { askPassword }) {
     /** Whether the zoom follows the width of the view (so it should re-fit when the view narrows). */
     get fitsWidth() { return viewer.currentScaleValue === "page-width"; },
     goToPage: (n) => { viewer.currentPageNumber = n; },
-    /** The open document's page and zoom, to hand back to `open` later; null if none is open. */
+    /** The open document's zoom, page and place on it, to hand back to `open` later; null if none is open. */
     get view() { return doc ? currentView() : null; },
     get pageCount() { return viewer.pagesCount; },
     /** pdf.js's view of page `n` (1-based): its `div` and current `viewport`. */

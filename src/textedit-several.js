@@ -1,10 +1,15 @@
 // Editing several paragraphs of a page at once, and lists, whose later numbers follow when an item comes or goes.
 import { labelFor, markerOf, relabel } from "./lists.js";
+import { pagesOf } from "./textedit-break.js";
+import { apply } from "./textedit-lines.js";
 import { NEW_PARAGRAPH, findParagraph, paragraphsOn, replaceParagraph } from "./textedit-pdf.js";
 import { readAgain } from "./textedit-read.js";
+import { addRow, deleteRow } from "./textedit-tablerows.js";
 
 const SAME_PLACE = 1; // pt; items of one list start this close to one left edge
 const PAGES_AHEAD = 1; // a list goes on if its next item is on the same page or the next
+
+const UNWRITTEN = { lines: 0, usedOwnFont: true, fallbackChars: [], changedBangla: false, overflows: false, overflowLines: 0, newPage: null, lastPage: null }; // replaceParagraph's result where no text was written
 
 const textOf = (runs) => runs.map((r) => r.text).join("");
 const countItems = (texts) => texts.filter((t) => { const m = markerOf(t); return m && m.kind !== "bullet"; }).length;
@@ -54,12 +59,17 @@ async function renumber(bytes, last, by, open) {
  * Write the edited paragraphs of one page. `paras` (findParagraph's, on these bytes, sharing `styles`: see textedit-group.js) run
  * from top to bottom; `edits` says for each what it became: null when it stayed, else its blocks [{runs, align?, leading?}],
  * none when it was deleted. The last goes first: an edit only moves what's below it. When numbered items
- * came or went, the numbers after them in their list follow.
- * @returns {Promise<object>} as replaceParagraph's, for all of them together; without `bytes` when one doesn't fit
+ * came or went, the numbers after them in their list follow. `row`: with "add" the table they're in gets another row under theirs, with "delete"
+ * theirs goes, and what became of them with it.
+ * @returns {Promise<object>} as replaceParagraph's, for all of them together; without `bytes` when one doesn't fit; for a new row also `place`,
+ *   {pageIndex, point}: the middle of its first cell (PDF user space)
  */
-export async function replaceParagraphs(bytes, paras, edits, { allowOverflow = true, move = [0, 0], links = true, close = true } = {}) {
-  const results = [];
-  let out = bytes;
+export async function replaceParagraphs(bytes, paras, edits, { allowOverflow = true, move = [0, 0], links = true, close = true, row = null } = {}) {
+  if (row === "delete") return { ...UNWRITTEN, ...await deleteRow(bytes, paras[0]) };
+  const added = row ? await addRow(bytes, paras[0]) : null; // (first: the edits don't change where it goes)
+  const results = added ? [{ ...UNWRITTEN, ...added }] : [];
+  const moves = [...added?.moves ?? []]; // where the edits so far took what's above or beside them
+  let out = added?.bytes ?? bytes;
   // words that went to another paragraph need the font of the one they're from
   const moved = [...new Set(paras.flatMap(({ ownStyles: [from, to] = [0, Infinity], styles }, i) => (edits[i] ?? []).flatMap((b) => b.runs)
     .filter(({ style }) => style < from || style >= to).map(({ style }) => styles[style]?.font.rawName)).filter(Boolean))];
@@ -77,16 +87,16 @@ export async function replaceParagraphs(bytes, paras, edits, { allowOverflow = t
   for (let i = paras.length - 1; i >= 0; i--) {
     const blocks = edits[i];
     if (!blocks) continue;
-    const para = out === bytes ? paras[i] : readAgain(out, paras[i]);
+    const para = out === bytes ? paras[i] : readAgain(out, paras[i], moves);
     const runs = blocks.flatMap((b, n) => [...(n ? [{ ...b.runs[0], text: NEW_PARAGRAPH, link: undefined }] : []), ...b.runs]);
     const result = await replaceParagraph(out, para, runs, { allowOverflow, move, links, close, keepFonts: moved,
       blocks: blocks.length ? blocks.map(({ align, leading }) => ({ align, leading })) : undefined });
     if (!result.bytes) return result;
     out = result.bytes;
+    moves.push(...result.moves);
     results.push(result);
   }
-  const max = (key) => results.map((r) => r[key]).filter((v) => v !== null).reduce((a, b) => Math.max(a, b), -1);
-  const orNull = (n) => (n === -1 ? null : n);
+  const place = added && results.slice(1).flatMap((r) => r.moves).reduce((at, step) => step(at), added.place);
   return {
     bytes: out,
     lines: results.reduce((n, r) => n + r.lines, 0),
@@ -95,6 +105,7 @@ export async function replaceParagraphs(bytes, paras, edits, { allowOverflow = t
     changedBangla: results.some((r) => r.changedBangla),
     overflows: results.some((r) => r.overflows),
     overflowLines: 0,
-    newPage: orNull(max("newPage")), lastPage: orNull(max("lastPage")),
+    ...pagesOf(results),
+    ...(place && { place: { pageIndex: place.pageIndex, point: apply(paras[0].toUser, [place.x, place.y]) } }),
   };
 }

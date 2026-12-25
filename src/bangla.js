@@ -4,6 +4,7 @@
 import { PDFName } from "pdf-lib";
 import { BANGLA_FILES } from "./bangla-font.js";
 import { BANGLA_FAMILY } from "./fontnames.js";
+import { toUnicode } from "./tounicode.js";
 
 export const BANGLA = /[\u0980-\u09ff\u0964\u0965][\u0980-\u09ff\u0964\u0965\u200c\u200d]*/g; // with the danda and the (non-)joiners
 const GLYPHS_PER_FONT = 255;
@@ -70,28 +71,8 @@ function toPdfPath(svg, dx, dy) {
   return { path: out.join("\n"), points };
 }
 
-const hex = (n, digits) => n.toString(16).padStart(digits, "0").toUpperCase();
-const utf16 = (text) => Array.from({ length: text.length }, (_, i) => hex(text.charCodeAt(i), 4)).join("");
-
-function toUnicode(syllables) {
-  const lines = syllables.map(({ text }, i) => `<${hex(i + 1, 2)}> <${utf16(text)}>`);
-  const blocks = [];
-  for (let i = 0; i < lines.length; i += 100) blocks.push(`${Math.min(100, lines.length - i)} beginbfchar\n${lines.slice(i, i + 100).join("\n")}\nendbfchar`);
-  return `/CIDInit /ProcSet findresource begin
-12 dict begin
-begincmap
-/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def
-/CMapName /Adobe-Identity-UCS def
-/CMapType 2 def
-1 begincodespacerange
-<00> <FF>
-endcodespacerange
-${blocks.join("\n")}
-endcmap
-CMapName currentdict /CMap defineresource pop
-end
-end`;
-}
+/** The code of a font's `i`th syllable. */
+const codeOf = (i) => (i + 1).toString(16).padStart(2, "0");
 
 /** A PDF font whose glyphs are these syllables, coded 1, 2, ... */
 function makeFont(doc, { hb, font }, syllables, weight) {
@@ -114,7 +95,7 @@ function makeFont(doc, { hb, font }, syllables, weight) {
     Type: "Font", Subtype: "Type3", Name: name, FontBBox: box, FontMatrix: [0.001, 0, 0, 0.001, 0, 0], Resources: {},
     FirstChar: 1, LastChar: syllables.length, Widths: widths, CharProcs: procs,
     Encoding: { Type: "Encoding", Differences: [1, ...syllables.map((_, i) => PDFName.of(`s${i + 1}`))] },
-    ToUnicode: context.register(context.flateStream(toUnicode(syllables))),
+    ToUnicode: context.register(context.flateStream(toUnicode(syllables.map(({ text }, i) => [codeOf(i), text])))),
     FontDescriptor: context.register(context.obj({ Type: "FontDescriptor", FontName: name, Flags: 32, FontBBox: box, ItalicAngle: 0,
       Ascent: ascender, Descent: descender, CapHeight: ascender, StemV: weight === "Bold" ? 140 : 80, FontWeight: weight === "Bold" ? 700 : 400 })),
   }));
@@ -135,7 +116,7 @@ export async function banglaFonts(doc, words, bold) {
   const fontOf = new Map();
   for (let i = 0; i < syllables.length; i += GLYPHS_PER_FONT) {
     const part = syllables.slice(i, i + GLYPHS_PER_FONT);
-    const codes = new Map(part.map(([key, { width }], n) => [key, { hex: hex(n + 1, 2), width }]));
+    const codes = new Map(part.map(([key, { width }], n) => [key, { hex: codeOf(n), width }]));
     const font = {
       ref: makeFont(doc, shaper, part.map(([, s]) => s), weight),
       name: "QuireBangla",

@@ -6,7 +6,10 @@
 import * as mupdf from "mupdf";
 import { PDFDict, PDFHexString, PDFName, StandardFonts } from "pdf-lib";
 import fontkit from "@pdf-lib/fontkit";
-import { BANGLA_LETTER } from "./fontnames.js";
+import { BANGLA_LETTER, UNNAMED, UNNAMED_LETTER } from "./fontnames.js";
+import { bytesOf, freeing, inBuffer, listen, once } from "./mupdf-memory.js";
+import { TALLEST, apply, heightOf, openPdf, saved } from "./textedit-lines.js";
+import { codesInCMap, isWanted, toUnicode } from "./tounicode.js";
 
 // ---------- the page's fonts ----------
 
@@ -46,60 +49,108 @@ export function pageFonts(page) {
 
 const isNamed = (name, rawName) => name === rawName || (rawName.length >= FZ_NAME_MAX && name.startsWith(rawName));
 
+const descriptorOf = (font) => (font.get("Subtype").asName() === "Type0" ? font.get("DescendantFonts").get(0) : font).get("FontDescriptor");
+
+/**
+ * MuPDF removes a letter when a box touches it at all, and how high it is comes from its font. A maths font (Word's Cambria
+ * Math) says several lines, so such letters would go with the text above and below them. Without its file and measures a
+ * font is as high as others, so those are taken out of the page's tall fonts; the function returned puts them back, before saving.
+ */
+export function hideTallFonts(page, fonts) {
+  const tall = new Set();
+  once(page.toStructuredText("preserve-whitespace"), (text) => text.walk(freeing({
+    onChar(c, origin, font, size, quad) { if (heightOf(quad) > size * TALLEST) tall.add(font.getName()); },
+  })));
+  const taken = [];
+  for (const { name, ref } of fonts) {
+    // (without its file, a font's letters are as wide as the PDF says, if it does)
+    if (![...tall].some((rawName) => isNamed(name, rawName)) || (ref.get("Subtype").asName() !== "Type0" && !ref.get("Widths").isArray())) continue;
+    const descriptor = descriptorOf(ref);
+    if (!descriptor.isDictionary()) continue;
+    for (const key of ["FontFile", "FontFile2", "FontFile3", "Ascent", "Descent", "FontBBox"]) {
+      const value = descriptor.get(key);
+      if (value.isNull()) continue;
+      taken.push(() => descriptor.put(key, value));
+      descriptor.delete(key);
+    }
+  }
+  if (taken.length) mupdf.emptyStore(); // it has the fonts as they were
+  return () => taken.forEach((putBack) => putBack());
+}
+
 /** The embedded TrueType/OpenType file of a PDF font object, if it has one. */
 function embeddedFontFile(font) {
-  const desc = font.get("Subtype").asName() === "Type0"
-    ? font.get("DescendantFonts").get(0).get("FontDescriptor") : font.get("FontDescriptor");
+  const desc = descriptorOf(font);
   if (!desc.isDictionary()) return null;
   const ttf = desc.get("FontFile2");
   const otf = desc.get("FontFile3");
-  if (ttf.isStream()) return ttf.readStream().asUint8Array().slice();
-  if (otf.isStream() && otf.get("Subtype").asName() === "OpenType") return otf.readStream().asUint8Array().slice();
+  if (ttf.isStream()) return bytesOf(ttf.readStream());
+  if (otf.isStream() && otf.get("Subtype").asName() === "OpenType") return bytesOf(otf.readStream());
   return null; // bare CFF and Type 1 can't be embedded again; their letters are reached by code
 }
 
-// ---------- which code draws which letter ----------
+// ---------- letters the PDF has no text for ----------
 
-const hexToText = (hex) => {
-  let out = "";
-  for (let i = 0; i + 4 <= hex.length; i += 4) out += String.fromCharCode(parseInt(hex.slice(i, i + 4), 16));
-  return out;
-};
-const MAX_CODES = 0x20000; // a map is read this far: a broken or hostile one can list ranges without end
-const CODES_PER_LETTER = 4; // enough for one that's still in a subset font
+const codeOf = (glyph) => glyph.toString(16).padStart(4, "0");
 
-/** Whether a glyph's text is wanted: one of the letters, or a ligature of them ("fi"). */
-const isWanted = (text, wanted) => wanted.has(text) || (text.length > 1 && [...text].every((c) => wanted.has(c)));
+/** Whether the codes of a PDF font are the numbers of its glyphs. */
+const hasGlyphCodes = (font) => font.get("Subtype").asName() === "Type0" && String(font.get("Encoding")) === "/Identity-H"
+  && font.get("DescendantFonts", 0, "Subtype").asName() === "CIDFontType2" && !font.get("DescendantFonts", 0, "CIDToGIDMap").isStream();
 
-/** The codes (hex) a ToUnicode map gives for the wanted letters: [[code, letter or ligature]]. */
-export function codesInCMap(cmap, wanted) {
-  const out = [];
-  const counts = new Map();
-  let left = MAX_CODES;
-  const add = (code, text) => {
-    const count = counts.get(text) ?? 0;
-    if (count >= CODES_PER_LETTER || !isWanted(text, wanted)) return;
-    counts.set(text, count + 1);
-    out.push([code, text]);
-  };
-  for (const [, body] of cmap.matchAll(/beginbfchar([\s\S]*?)endbfchar/g)) {
-    for (const [, code, to] of body.matchAll(/<\s*([0-9a-f]+)\s*>\s*<\s*([0-9a-f]+)\s*>/gi)) add(code, hexToText(to));
-  }
-  for (const [, body] of cmap.matchAll(/beginbfrange([\s\S]*?)endbfrange/g)) {
-    for (const [, lo, hi, first, list] of body.matchAll(/<\s*([0-9a-f]+)\s*>\s*<\s*([0-9a-f]+)\s*>\s*(?:<\s*([0-9a-f]+)\s*>|\[([^\]]*)\])/gi)) {
-      const start = parseInt(lo, 16);
-      const count = Math.min(parseInt(hi, 16) - start, left);
-      left -= Math.max(0, count) + 1;
-      if (left <= 0) return out;
-      const each = list?.match(/[0-9a-f]+/gi);
-      for (let i = 0; i <= count; i++) {
-        const to = each ? each[i] : (parseInt(first, 16) + i).toString(16).padStart(first.length, "0");
-        if (to) add((start + i).toString(16).padStart(lo.length, "0"), hexToText(to));
-      }
-    }
-  }
-  return out;
+/** Calls `each(font, place, glyph, code point)` for every letter `page` draws; the glyph is -1 for the rest of a ligature. */
+export function walkLetters(page, each) {
+  const see = (text, ctm) => text.walk(freeing({
+    showGlyph(font, trm, glyph, unicode) { each(font, apply(ctm, [trm[4], trm[5]]), glyph, unicode); },
+  }));
+  const seeStroked = (text, stroke, ctm) => see(text, ctm);
+  listen({ fillText: see, strokeText: seeStroked, clipText: see, clipStrokeText: seeStroked, ignoreText: see }, (device) => page.run(device, mupdf.Matrix.identity));
 }
+
+/** The page's font called `rawName`, if there's just one and its codes are its glyphs' numbers. */
+function glyphCodedFont(fonts, rawName) {
+  const own = fonts.filter(({ name }) => isNamed(name, rawName));
+  return own.length === 1 && hasGlyphCodes(own[0].ref) ? own[0].ref : null;
+}
+
+/** Tells the letters of a page that are read as \ufffd apart: `c` of each of `letters` becomes its private-use character, if its font (one of the page's `fonts`) allows it. */
+export function tellApart(page, fonts, letters) {
+  const glyphs = [];
+  walkLetters(page, (font, at, glyph) => { if (glyph >= 0) glyphs.push({ glyph, at, rawName: font.getName() }); });
+  for (const ch of letters) {
+    const { rawName } = ch.font;
+    const found = glyphs.find(({ at, rawName: name }) => name === rawName && Math.hypot(at[0] - ch.origin[0], at[1] - ch.origin[1]) < 0.01);
+    if (found && glyphCodedFont(fonts, rawName)) ch.c = String.fromCodePoint(UNNAMED + found.glyph);
+  }
+}
+
+/** The list of letters of a page's font as [[code, text]], if its letters can be given names. */
+const listOf = (font) => (font?.get("ToUnicode").isStream() ? codesInCMap(once(font.get("ToUnicode").readStream(), (b) => b.asString())) : null);
+
+/** Whether letters of the page's font `rawName` can be given names (see nameLetters). shortcut: only in a font that has a list, else the letters named by other means would lose theirs. */
+export const canName = (fonts, rawName) => Boolean(listOf(glyphCodedFont(fonts, rawName)));
+
+/**
+ * Letters the PDF has no text for, or the wrong one, get it: `names` is [{rawName, glyph, is}] for fonts on page `pageIndex`. The font's own
+ * list is written anew, so they can be searched, copied and typed wherever the document uses it.
+ */
+export function nameLetters(bytes, pageIndex, names) {
+  const pdf = openPdf(bytes);
+  try {
+    const fonts = pageFonts(pdf.loadPage(pageIndex));
+    for (const [rawName, letters] of Map.groupBy(names, (n) => n.rawName)) {
+      const font = glyphCodedFont(fonts, rawName);
+      const list = listOf(font);
+      if (!list) continue; // nothing on the page is in it any more
+      const named = new Map([...list.map(([code, text]) => [code.toLowerCase(), text]), ...letters.map(({ glyph, is }) => [codeOf(glyph), is])]);
+      font.put("ToUnicode", inBuffer(toUnicode([...named]), (b) => pdf.addStream(b, {})));
+    }
+    return saved(pdf);
+  } finally {
+    pdf.destroy();
+  }
+}
+
+// ---------- which code draws which letter ----------
 
 const PROBE_SIZE = 100;   // font size of the test page's letters
 const PROBE_CELL = 400;   // each letter gets its own cell this big, so none touch
@@ -110,8 +161,9 @@ const PROBE_SCALE = 0.1;  // drawn this small to see which codes leave ink
  * What each code really draws, found by drawing it: a throwaway page in the same document shows one
  * code per cell; MuPDF reads the letters back with their widths, and codes that leave no ink (letters cut
  * out of a subset font) are dropped. Returns a Map: letter or ligature -> {code, width per point of size, scale}.
+ * `unnamed`: which letter a code is that the PDF has no text for.
  */
-function probe(pdf, ref, codes) {
+function probe(pdf, ref, codes, unnamed = new Map()) {
   const rows = Math.ceil(codes.length / PROBE_COLUMNS);
   const at = (i) => [(i % PROBE_COLUMNS + 0.25) * PROBE_CELL, (Math.floor(i / PROBE_COLUMNS) + 0.5) * PROBE_CELL];
   const [width, height] = [PROBE_COLUMNS * PROBE_CELL, rows * PROBE_CELL];
@@ -119,12 +171,12 @@ function probe(pdf, ref, codes) {
   const [fonts, resources] = [pdf.newDictionary(), pdf.newDictionary()];
   fonts.put("F", ref);
   resources.put("Font", fonts);
-  pdf.insertPage(-1, pdf.addPage([0, 0, width, height], 0, resources, contents));
+  pdf.insertPage(-1, inBuffer(contents, (b) => pdf.addPage([0, 0, width, height], 0, resources, b)));
   const last = pdf.countPages() - 1;
   try {
     const page = pdf.loadPage(last);
     const cells = new Map(); // cell -> what was read in it
-    page.toStructuredText("preserve-whitespace").walk({
+    once(page.toStructuredText("preserve-whitespace"), (text) => text.walk(freeing({
       onChar(c, [x, y], font, size, q) {
         const i = Math.round(x / PROBE_CELL - 0.25) + Math.round((height - y) / PROBE_CELL - 0.5) * PROBE_COLUMNS;
         const advance = q[2] - q[0];
@@ -132,7 +184,7 @@ function probe(pdf, ref, codes) {
         if (!codes[i] || (Math.abs(at(i)[0] - x) > 1 && advance > 0.01)) return;
         cells.set(i, [...(cells.get(i) ?? []), { c, size, advance }]);
       },
-    });
+    })));
     const pix = page.toPixmap(mupdf.Matrix.scale(PROBE_SCALE, PROBE_SCALE), mupdf.ColorSpace.DeviceGray, false);
     const [px, stride, cell] = [pix.getPixels(), pix.getStride(), PROBE_CELL * PROBE_SCALE];
     const inked = (i) => {
@@ -144,7 +196,7 @@ function probe(pdf, ref, codes) {
     const letters = new Map();
     for (const [i, read] of cells) {
       const [{ size }] = read;
-      const c = read.map((r) => r.c).join("");
+      const c = unnamed.get(codes[i]) ?? read.map((r) => r.c).join("");
       const advance = read.reduce((w, r) => w + r.advance, 0);
       if (c.includes("\ufffd") || advance <= 0 || letters.has(c) || (c.trim() && !inked(i))) continue;
       letters.set(c, { code: codes[i], width: advance / size, scale: PROBE_SIZE / size });
@@ -162,10 +214,11 @@ const ALL_BYTES = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(
 function lettersOf(pdf, font, wanted) {
   if (font.get("Subtype").asName() !== "Type0") return probe(pdf, font, ALL_BYTES);
   const map = font.get("ToUnicode");
+  const unnamed = new Map(hasGlyphCodes(font) ? [...wanted].filter((c) => UNNAMED_LETTER.test(c)).map((c) => [codeOf(c.codePointAt(0) - UNNAMED), c]) : []);
   // shortcut: a Type0 font without ToUnicode is only reused through its file; its codes would need its CMap
-  if (!map.isStream() || /-V$/.test(font.get("Encoding").isName() ? font.get("Encoding").asName() : "")) return new Map();
-  const codes = codesInCMap(map.readStream().asString(), wanted).map(([code]) => code);
-  return codes.length ? probe(pdf, font, codes) : new Map();
+  const isListed = map.isStream() && !/-V$/.test(font.get("Encoding").isName() ? font.get("Encoding").asName() : "");
+  const codes = [...(isListed ? codesInCMap(once(map.readStream(), (b) => b.asString()), wanted).map(([code]) => code) : []), ...unnamed.keys()];
+  return codes.length ? probe(pdf, font, codes, unnamed) : new Map();
 }
 
 const KEEP_KEY = "QuireFonts"; // on the page while it's edited, so the fonts survive removing their text
@@ -189,11 +242,12 @@ export function leaveOnPage(page, kept, keys) {
 
 /**
  * What's needed to write `pieces` of text in the font `rawName` after its old letters are gone: which of the
- * page's fonts has which letter, and the font file for the rest. Also ties those fonts to the page.
+ * page's fonts has which letter, and the font file for the rest. Also ties those fonts to the page. `had`: the text that was in this font;
+ * a letter without a name is only one of its own if it's in there.
  * @returns {{own: {key: string, letters: Map}[], file: Uint8Array|null}}
  */
-export function collectFont(pdf, page, fonts, rawName, pieces) {
-  const wanted = new Set(pieces.join(""));
+export function collectFont(pdf, page, fonts, rawName, pieces, had) {
+  const wanted = new Set([...pieces.join("")].filter((c) => !UNNAMED_LETTER.test(c) || had.includes(c)));
   const own = [];
   let file = null;
   if (!rawName) return { own, file };
@@ -360,7 +414,7 @@ async function pickLetterFonts(doc, kept, { own, file, spare = [] }, style, piec
   const isSpare = (c) => !fallbackSet.has(c.codePointAt(0)) && spareFor.has(c);
   const unsupported = missing.filter((c) => !fallbackSet.has(c.codePointAt(0)) && !isSpare(c));
   if (unsupported.length) {
-    throw Object.assign(new Error(unsupported.includes("\ufffd")
+    throw Object.assign(new Error(unsupported.some((c) => c === "\ufffd" || UNNAMED_LETTER.test(c))
       ? "This PDF doesn't say which letter stands where you see \ufffd. Type the right letter over it first."
       : `These characters can't be typed here yet: ${unsupported.join("")}`), { unsupported });
   }

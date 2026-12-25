@@ -8,16 +8,22 @@
 //   when it shrinks, that is moved up to close the gap.
 import * as mupdf from "mupdf";
 import {
-  PDFDocument, PDFOperator, beginText, cmyk, degrees, endText, grayscale, popGraphicsState, pushGraphicsState, rgb,
+  PDFOperator, beginText, cmyk, degrees, endText, grayscale, popGraphicsState, pushGraphicsState, rgb,
   rotateAndSkewTextRadiansAndTranslate, setFillingColor, setFontAndSize, toRadians,
 } from "pdf-lib";
 import { BANGLA_FAMILY, BANGLA_LETTER, familyOf, fontIn } from "./fontnames.js";
-import { collectFont, leaveOnPage, pageFonts, pickFonts, takeKeptFonts, tieFonts } from "./textedit-fonts.js";
+import { collectFont, hideTallFonts, leaveOnPage, pageFonts, pickFonts, takeKeptFonts, tieFonts } from "./textedit-fonts.js";
 import { markerOf } from "./lists.js";
 import { putAnnotsBack, setAside } from "./textedit-annots.js";
-import { insertPageLike, paperColor, splitBlock } from "./textedit-cut.js";
-import { lowestGap, runOn } from "./textedit-flow.js";
-import { STRETCH, apply, openPdf } from "./textedit-read.js";
+import { breakPage, pagesOf } from "./textedit-break.js";
+import { cutOut, inBlock, keptAbove, moveBlock, moveDown, pagesLike, paperColor, placePiece } from "./textedit-cut.js";
+import { runOn } from "./textedit-flow.js";
+import { lowestCut } from "./textedit-page.js";
+import { prepareRemoval } from "./pdf-removal.js";
+import { downOf, shiftPage, stepOf } from "./textedit-shift.js";
+import { growCell } from "./textedit-table.js";
+import { SPACE_GAP, apply, loadDoc, openPdf, saveDoc, saved } from "./textedit-lines.js";
+import { STRETCH, growBeside, hasRoom, underRow } from "./textedit-below.js";
 
 export { findParagraph, newParagraph, paragraphsOn } from "./textedit-read.js";
 
@@ -39,7 +45,7 @@ const DESCENT = 0.25; // a line's letters reach about this many font sizes below
  * How an edit that no longer fits is split over new pages (page space; `baselines` are the new lines', below the
  * first): `starts` is the first line of each new page that gets lines, and the lines before it stay; the block
  * below is split at `split` (its part above moves down by `grownBy` on this page, the rest follows the text over;
- * null when there's no block). Null when nothing has to move over.
+ * null when there's no block), `table`: the table that this cuts in two, if any. Null when nothing has to move over, or a box around the text doesn't fit: it isn't split.
  */
 function flowPlan({ size }, { firstPage, limit, below, contentTop, ascent }, baselines, grownBy) {
   const count = baselines.length;
@@ -49,13 +55,19 @@ function flowPlan({ size }, { firstPage, limit, below, contentTop, ascent }, bas
     return i;
   };
   let next = fitting(0, firstPage[1]);
-  if (next === count) return below ? { starts: [], split: lowestGap(below.items, below.rect[1], grownBy, limit) } : null;
+  const [cut, boxBottom] = [below?.rect[1], below?.deco?.[3]];
+  if (next === count) {
+    if (!below) return null;
+    const { at: split = cut, table } = lowestCut(boxBottom ? [...below.items, [cut, boxBottom, false]] : below.items, cut, grownBy, limit) ?? {};
+    return split < boxBottom ? null : { starts: [], split, table };
+  }
+  if (boxBottom) return null;
   const starts = [];
   while (next < count) {
     starts.push(next);
     next = Math.max(next + 1, fitting(next, contentTop + ascent)); // at least one line a page
   }
-  return { starts, split: below ? below.rect[1] : null };
+  return { starts, split: below ? cut : null };
 }
 
 // ---------- layout ----------
@@ -63,10 +75,10 @@ function flowPlan({ size }, { firstPage, limit, below, contentTop, ascent }, bas
 /**
  * Greedy word wrap over ranges of `text`: `maxWidth(i, start)` is the room on line i, which starts at `start`, and
  * `widthOf(start, end)` measures text.slice(start, end). Hard line breaks are kept.
- * `keptEnd(start)` may say where a line starting there must end.
+ * `keptEnd(start)` may say where a line starting there must end, and a word wider than `widest(start)` is broken.
  * @returns {[number, number][]} each line's [start, end)
  */
-export function wrapRanges(text, maxWidth, widthOf, keptEnd = () => null) {
+export function wrapRanges(text, maxWidth, widthOf, keptEnd = () => null, widest = () => Infinity) {
   const lines = [];
   let blockStart = 0;
   for (const block of text.split(BREAK)) {
@@ -78,6 +90,10 @@ export function wrapRanges(text, maxWidth, widthOf, keptEnd = () => null) {
       let end = keptEnd(start) ?? null;
       if (end === null) {
         end = after(start, /[^ ]/);
+        if (widthOf(start, end) > widest(start)) {
+          const room = Math.max(maxWidth(lines.length, start), widthOf(start, start + 1)); // at least a letter
+          while (widthOf(start, end) > room) end--;
+        }
         for (let next; end < blockEnd; end = next) {
           next = after(after(end, / /), /[^ ]/);
           if (text[next - 1] === " " || widthOf(start, next) > maxWidth(lines.length, start)) break;
@@ -89,6 +105,18 @@ export function wrapRanges(text, maxWidth, widthOf, keptEnd = () => null) {
     blockStart = blockEnd + 1;
   }
   return lines;
+}
+
+/**
+ * How wide a word that starts at `left` may be: in a table it may take the space beside the text, but not leave its cell.
+ * shortcut: elsewhere it isn't broken, and a broken one is read as two words when it's edited again.
+ */
+function widestWord({ cell, align, columnLeft, right }, left, size) {
+  if (!cell) return Infinity;
+  const [x0, , x1] = cell.rect;
+  const middle = (columnLeft + right) / 2;
+  const room = align === "right" ? right - x0 : align === "center" ? 2 * Math.min(middle - x0, x1 - middle) : x1 - left;
+  return room - size * SPACE_GAP;
 }
 
 /** Greedy word wrap of plain text; `width(s)` measures a string. */
@@ -274,7 +302,7 @@ function relaid({ layout, toUser }, align, move) {
   if (move.some(Boolean)) {
     const [a, b, c, d] = Matrix.invert(toUser);
     const [x, y] = out.firstPage;
-    out = { ...out, below: null, spaceBelow: Infinity, firstPage: [x + move[0] * a + move[1] * c, y + move[0] * b + move[1] * d] };
+    out = { ...out, below: null, cell: null, spaceBelow: Infinity, firstPage: [x + move[0] * a + move[1] * c, y + move[0] * b + move[1] * d] };
   }
   return out;
 }
@@ -300,37 +328,45 @@ function withHanging(glyphs, text, { size, layout: { itemLeft, firstLeft } }) {
 }
 const MIN_MARKER_SPACE = 0.2;
 
-/** Draw the part `rect` (page space) of the edited page in `bytesOf` on `target`; `options` takes its top edge. */
-async function placePiece(doc, target, para, bytesOf, rect, options) {
-  const [l, b, r, t] = Rect.transform(rect, para.toUser);
-  const source = (await PDFDocument.load(bytesOf)).getPage(para.pageIndex);
-  target.drawPage(await doc.embedPage(source, { left: l, bottom: b, right: r, top: t }, [1, 0, 0, 1, 0, 0]), options(t));
-}
-/** Options for placePiece: `d` points down the page (up when negative). */
-const moveDown = ({ toUser: m }, d) => () => ({ x: m[2] * d, y: m[3] * d });
-const inBlock = ([a, b, c, d], [x0, y0, x1, y1]) => (a + c) / 2 > x0 && (a + c) / 2 < x1 && (b + d) / 2 > y0 && (b + d) / 2 < y1;
-
 /** Finish deleting a paragraph whose letters are gone; with `close`, what's below moves up into its place if nothing is in the way. */
 async function deleteParagraph(removed, para, close, tied) {
-  const { layout: { below, above }, toUser: m } = para;
+  const { layout: { below, above, cell }, toUser: m } = para;
   const top = Math.min(...para.original.boxes.filter(Boolean).map((b) => b[1]));
   const bottom = Math.max(...para.original.boxes.filter(Boolean).map((b) => b[3]));
   // of the two gaps, above it and below it, the larger one stays
   // (a box around it closes up as well, so its own bottom edge doesn't count)
-  const next = below ? Math.min(...below.items.map(([t]) => t).filter((t) => t > (top + bottom) / 2)) : Infinity;
+  const next = cell ? cell.next ?? Infinity : below ? Math.min(...below.items.map(([t]) => t).filter((t) => t > (top + bottom) / 2)) : Infinity;
   const wanted = Math.min(next - top, bottom - (above ?? -Infinity));
+  // (an empty cell stays as high as a line)
+  if (cell && close) return closeUp(removed, para, growCell(cell, (...by) => underRow(below, ...by), Number.isFinite(wanted) ? -wanted : -para.layout.baselines.at(-1)), tied);
   const deco = below?.deco;
   // shortcut: a box closes up only on unrotated pages, and only while something is left above in it
   const canClose = !deco || (m[1] === 0 && m[2] === 0 && m[3] < 0 && above !== null && above > deco[1]);
-  const pulled = close && below && canClose && Number.isFinite(wanted) && wanted > 0 && below.rect[1] - wanted >= below.ceiling ? wanted : 0;
-  const { kept, block, top: boxTop, topRect } = pulled ? splitBlock(removed, para.pageIndex, below.rect, deco) : { kept: removed };
-  const doc = await PDFDocument.load(kept);
+  const closes = close && below && canClose && Number.isFinite(wanted) && wanted > 0;
+  const besideIt = closes ? growBeside(below, -wanted) : null;
+  if (besideIt && shiftPage(removed, para.pageIndex, besideIt)) return closeUp(removed, para, besideIt, tied);
+  const pulled = closes && below.rect[1] - wanted >= below.ceiling ? wanted : 0;
+  const { kept, block, top: boxTop, topRect } = pulled ? moveBlock(removed, para.pageIndex, below, -pulled) : { kept: removed };
+  const doc = await loadDoc(kept);
   const page = doc.getPage(para.pageIndex);
   leaveOnPage(page, takeKeptFonts(page), tied);
   if (boxTop) await placePiece(doc, page, para, boxTop, [topRect[0], topRect[1], topRect[2], topRect[3] - pulled], moveDown(para, 0));
-  if (pulled) await placePiece(doc, page, para, block, below.rect, moveDown(para, -pulled));
+  if (block) await placePiece(doc, page, para, block, below.rect, moveDown(para, -pulled));
   putAnnotsBack(doc, { page, para, text: "", written: [], movedBy: (box) => (pulled && inBlock(box, below.rect) ? { page, down: -pulled } : null) });
-  return { bytes: await doc.save(), lines: 0, usedOwnFont: true, fallbackChars: [], overflows: false, overflowLines: 0, pushed: 0, pulled, newPage: null, lastPage: null };
+  return { bytes: await saveDoc(doc), lines: 0, usedOwnFont: true, fallbackChars: [], overflows: false, overflowLines: 0, pushed: 0, pulled, newPage: null, lastPage: null, moves: [] };
+}
+
+/** Finish deleting a paragraph where the page changes as growCell (in a table) or growBeside says. */
+async function closeUp(removed, para, { by, areas }, tied) {
+  const { cells = [] } = para.layout.cell ?? {};
+  const change = { areas, cells };
+  const kept = shiftPage(removed, para.pageIndex, change);
+  const doc = await loadDoc(kept ?? removed);
+  const page = doc.getPage(para.pageIndex);
+  leaveOnPage(page, takeKeptFonts(page), tied);
+  putAnnotsBack(doc, { page, para, text: "", written: [], movedBy: (box) => (kept ? { page, down: downOf(box, areas, cells) } : null) });
+  return { bytes: await saveDoc(doc), lines: 0, usedOwnFont: true, fallbackChars: [], overflows: false, overflowLines: 0, pushed: 0, pulled: kept ? -by : 0, newPage: null, lastPage: null,
+    moves: kept ? [stepOf(para.pageIndex, change)] : [] };
 }
 
 // ---------- public: replace ----------
@@ -351,8 +387,8 @@ async function deleteParagraph(removed, para, close, tied) {
  * many lines too many it needs.
  * @returns {Promise<{bytes: Uint8Array|null, lines: number, usedOwnFont: boolean,
  *   fallbackChars: string[], overflows: boolean, overflowLines: number, pushed: number, pulled: number,
- *   newPage: number|null, lastPage: number|null}>} newPage: the index of the (first) page inserted for what no longer fit;
- *   lastPage: the last following page whose text moved to make room for it
+ *   newPage: number|null, lastPage: number|null, moves: Function[]}>} newPage: the index of the (first) page inserted for what no longer
+ *   fit; lastPage: the last following page whose text moved to make room for it; moves: where the rest of a table's row went (see readAgain)
  */
 export async function replaceParagraph(bytes, para, content, { allowOverflow = true, align = para.layout.align, leading: spacing, move = [0, 0], blocks = [{ align, leading: spacing }], close = false, links = false, keepFonts = [] } = {}) {
   // 1. remove only the old letters; resolve the new text's styles and copy their embedded fonts
@@ -361,26 +397,30 @@ export async function replaceParagraph(bytes, para, content, { allowOverflow = t
   let removed, text, styleAt, linkAt, styles, sources, tied;
   try {
     const page = pdf.loadPage(para.pageIndex);
+    prepareRemoval(pdf, page);
     let fonts = [];
     try { fonts = pageFonts(page); } catch { /* malformed resources: standard fonts */ }
     const runs = resolveStyles(para, typeof content === "string" ? [{ text: content }] : content, fonts.map((f) => f.name));
     ({ text, styleAt, linkAt } = flatten(runs));
     styles = [...new Set(styleAt)];
     sources = styles.map((s) => {
-      const collect = (rawName) => collectFont(pdf, page, fonts, rawName, piecesIn(text, styleAt, s));
+      const hadIn = (rawName) => para.runs.filter((r) => para.styles[r.style].font.rawName === rawName).map((r) => r.text).join("");
+      const collect = (rawName) => collectFont(pdf, page, fonts, rawName, piecesIn(text, styleAt, s), hadIn(rawName));
       return { ...collect(s.font.rawName), spare: s.before.rawName === s.font.rawName ? [] : collect(s.before.rawName).own };
     });
     tied = tieFonts(pdf, page, fonts, keepFonts);
     if (para.removeRects.length) {
+      const putBack = hideTallFonts(page, fonts);
       for (const r of para.removeRects) page.createAnnotation("Redact").setRect(r);
       page.applyRedactions(false, PDFPage.REDACT_IMAGE_NONE, PDFPage.REDACT_LINE_ART_NONE,
         PDFPage.REDACT_TEXT_REMOVE);
+      putBack();
     }
     if (para.removeMarks.length) {
       for (const [x0, y0, x1, y1] of para.removeMarks) page.createAnnotation("Redact").setRect([x0 - MARK_ROOM, y0 - MARK_ROOM, x1 + MARK_ROOM, y1 + MARK_ROOM]);
       page.applyRedactions(false, PDFPage.REDACT_IMAGE_NONE, PDFPage.REDACT_LINE_ART_REMOVE_IF_COVERED, PDFPage.REDACT_TEXT_NONE);
     }
-    removed = pdf.saveToBuffer("garbage=compact").asUint8Array().slice();
+    removed = saved(pdf);
   } finally {
     pdf.destroy();
   }
@@ -388,7 +428,7 @@ export async function replaceParagraph(bytes, para, content, { allowOverflow = t
 
   // 2. wrap the new text into the paragraph's column, measuring each style in its own font
   const layout = relaid(para, para.layout.align, move);
-  const { firstPage, leading, dir, spaceBelow, below } = layout;
+  const { leading, dir, spaceBelow, below, cell } = layout;
   // how each of the paragraphs it becomes is set; more of them than `blocks` are like the last
   const sets = text.split(NEW_PARAGRAPH).map((_, i) => {
     const { align: own = para.layout.align, leading: ratio } = blocks[Math.min(i, blocks.length - 1)];
@@ -407,7 +447,7 @@ export async function replaceParagraph(bytes, para, content, { allowOverflow = t
     return line && !isRewritten(start, end) ? end : null;
   };
   const layOut = async (from) => {
-    const doc = await PDFDocument.load(from);
+    const doc = await loadDoc(from);
     const kept = takeKeptFonts(doc.getPage(para.pageIndex));
     leaveOnPage(doc.getPage(para.pageIndex), kept, tied);
     const fonts = new Map();
@@ -418,7 +458,8 @@ export async function replaceParagraph(bytes, para, content, { allowOverflow = t
     for (let i = 1; i <= text.length; i++) upTo[i] ??= upTo[i - 1]; // line breaks take no room
     const widthOf = (a, b) => upTo[b] - upTo[a];
     const room = (start) => setAt(start).right - (setAt(start).fromRight ? setAt(start).columnLeft : leftOf(start));
-    return { doc, fonts, glyphs, widthOf, room, lines: wrapRanges(text, (i, start) => room(start) + para.size * WRAP_SLACK, widthOf, keptEnd) };
+    return { doc, fonts, glyphs, widthOf, room, lines: wrapRanges(text, (i, start) => room(start) + para.size * WRAP_SLACK, widthOf, keptEnd,
+      (start) => widestWord(setAt(start), leftOf(start), para.size)) };
   };
   let { doc, fonts, glyphs, lines, widthOf, room } = await layOut(removed);
   // where line i's baseline is, below the first line's old one: as in the PDF, then at the paragraph's line
@@ -438,19 +479,31 @@ export async function replaceParagraph(bytes, para, content, { allowOverflow = t
   growth.forEach((g, i) => drops.push(i ? drops[i - 1] + stepTo(i) : layout.ascent * (g - 1)));
   const change = drops.at(-1) - baselines.at(-1) + para.size * DESCENT * (growth.at(-1) - 1) + extraAfter(lines.length - 1);
   const grownBy = Math.abs(change) < 0.01 ? 0 : change;
-  const pushed = grownBy > 0 && below && below.bottom + grownBy <= below.limit ? grownBy : 0;
+  const inRow = cell && grownBy ? growCell(cell, (...by) => underRow(below, ...by), grownBy) : null; // in a table: how its row changes
+  const besideIt = !cell && grownBy ? growBeside(below, grownBy) : null; // where text beside it goes on: what moves
+  const apart = besideIt && shiftPage(removed, para.pageIndex, besideIt);
+  const needed = inRow ? inRow.by : grownBy; // how much more room it takes on the page
+  const pushed = needed > 0 && below && (apart || (inRow ? hasRoom(below, needed) : below.bottom + needed <= below.limit)) ? needed : 0;
   // all or nothing: a part-way pull would leave an odd-sized gap
-  const pulled = grownBy < 0 && below && below.rect[1] + grownBy >= below.ceiling ? -grownBy : 0;
+  const pulled = needed < 0 && below && (inRow || apart || below.rect[1] + needed >= below.ceiling) ? -needed : 0;
   const m = para.toUser; // page space (+y down) to user space
   // shortcut: decorations stretch, and text flows onto a new page, only on unrotated pages
   const upright = m[1] === 0 && m[2] === 0 && m[3] < 0;
-  // what doesn't fit continues on the next page; a box around it can't be split, though
+  // what doesn't fit in the gap below continues on the next page; a box around the text grows first, if it can
   // (only for real growth: something overlapping just below makes spaceBelow negative)
-  const needsRoom = !pushed && grownBy > Math.max(0, spaceBelow);
-  const plan = needsRoom && upright && !below?.deco ? flowPlan(para, layout, drops, grownBy) : null;
+  const box = below?.deco;
+  const isTight = !pushed && needed > Math.max(0, box ? Math.min(spaceBelow, box[3] - below.para[3]) : spaceBelow);
+  const plan = upright && !inRow && (isTight || (box && !pushed && grownBy > 0)) ? flowPlan(para, layout, drops, grownBy) : null;
   const reachesOnlyMargin = upright && !below && !para.isNew; // no plan then means its lines do fit
-  const overflows = needsRoom && !plan && !reachesOnlyMargin;
-  const overflowLines = overflows ? Math.ceil((grownBy - spaceBelow) / leading) : 0;
+  const moving = inRow ? { areas: inRow.areas, cells: cell.cells } : besideIt;
+  const stretched = inRow && !isTight ? shiftPage(removed, para.pageIndex, moving) : apart;
+  const overflows = inRow ? !stretched : isTight && !plan && !reachesOnlyMargin;
+  if (upright && (inRow ? isTight : needed > 0 && ((below?.apart && !besideIt) || plan?.table))) {
+    const broken = await breakPage(bytes, para, needed);
+    const again = broken && await replaceParagraph(broken.bytes, broken.para, content, { allowOverflow: false, align, leading: spacing, blocks, close, links, keepFonts });
+    if (again?.bytes) return { ...again, ...pagesOf([broken, again]), moves: [...broken.moves, ...again.moves] };
+  }
+  const overflowLines = overflows ? Math.max(1, Math.ceil((needed - spaceBelow) / leading)) : 0; // (a row may be stuck with room left)
   const wantedOwn = [...fonts].filter(([s]) => !s.chosen).map(([, f]) => f); // not a standard font the user picked
   const summary = {
     changedBangla: isRewritten(0, text.length) && BANGLA_LETTER.test(para.text),
@@ -458,51 +511,55 @@ export async function replaceParagraph(bytes, para, content, { allowOverflow = t
     usedOwnFont: wantedOwn.every((f) => f.usedOwn),
     fallbackChars: [...new Set(wantedOwn.flatMap((f) => f.usedFallback))],
     overflows, overflowLines, pushed: plan ? grownBy : pushed, pulled, newPage: plan ? para.pageIndex + 1 : null, lastPage: null,
+    moves: stretched ? [stepOf(para.pageIndex, moving)] : [],
   };
   if (overflows && !allowOverflow) return { ...summary, bytes: null };
 
-  // 3. make room (or close the gap): cut out the block below and draw it again lower (or higher),
-  // as real (searchable) content
+  // 3. make room (or close the gap): move the block below, and make the box around the paragraph longer (or shorter)
+  // (what can't be moved in place was cut out, and is drawn again as real, searchable content)
   const shift = plan ? 0 : pushed - pulled; // in page space, + is down
   const place = (target, bytesOf, rect, options) => placePiece(doc, target, para, bytesOf, rect, options);
   const moveBy = (d) => moveDown(para, d);
-  if (shift) {
-    const { kept, block, top, topRect } = splitBlock(removed, para.pageIndex, below.rect, upright ? below.deco : null);
+  const shiftBelow = async (from, area, by) => {
+    const { kept, block, top, topRect } = moveBlock(from, para.pageIndex, upright ? area : { ...area, deco: null }, by);
     ({ doc, glyphs, widthOf } = await layOut(kept));
     const page = doc.getPage(para.pageIndex);
     if (top) {
       // shrinking: the strip the lost lines took is dropped (pull-up checked nothing else is in it)
-      await place(page, top, [topRect[0], topRect[1], topRect[2], topRect[3] + Math.min(0, shift)], moveBy(0));
-      if (shift > 0) { // fill the gap with a thin slice from just above the cut, stretched (its top stays put)
-        const k = (STRETCH + shift) / STRETCH;
+      await place(page, top, [topRect[0], topRect[1], topRect[2], topRect[3] + Math.min(0, by)], moveBy(0));
+      if (by > 0) { // fill the gap with a thin slice from just above the cut, stretched (its top stays put)
+        const k = (STRETCH + by) / STRETCH;
         await place(page, top, [topRect[0], topRect[3] - STRETCH, topRect[2], topRect[3]], (t) => ({ x: 0, y: t * (1 - k), yScale: k }));
       }
     }
-    await place(page, block, below.rect, moveBy(shift));
-  }
-  let movedBy = (box) => (shift && inBlock(box, below.rect) ? { page: doc.getPage(para.pageIndex), down: shift } : null);
+    if (block) await place(page, block, keptAbove(area.rect, below.rect[3], by), moveBy(by));
+  };
+  if (stretched) ({ doc, glyphs, widthOf } = await layOut(stretched));
+  else if (shift && !inRow) await shiftBelow(removed, below, shift);
+  const firstPage = [layout.firstPage[0], layout.firstPage[1] + (stretched && inRow ? inRow.shift : 0)];
+  let movedBy = (box) => {
+    if (stretched) return { page: doc.getPage(para.pageIndex), down: downOf(box, moving.areas, moving.cells) };
+    return shift && inBlock(box, below.rect) ? { page: doc.getPage(para.pageIndex), down: shift } : null;
+  };
   const added = []; // the new pages, when the edit flows over
   if (plan) {
     const { starts, split } = plan;
-    const block = split === null ? null : splitBlock(removed, para.pageIndex, below.rect);
-    if (block) ({ doc, glyphs, widthOf } = await layOut(block.kept));
-    const { x, y, width, height } = doc.getPage(para.pageIndex).getMediaBox();
-    // light text needs its dark paper; shortcut: only its colour, artwork behind the text isn't copied
+    const [x0, cut, x1, floor] = below?.rect ?? [];
+    const [staying, over] = [[x0, cut, x1, split], [x0, split, x1, floor]]; // of the block below
+    const { kept, block } = below ? cutOut(removed, para.pageIndex, over) : { kept: removed };
+    if (split > cut) await shiftBelow(kept, { ...below, rect: staying }, grownBy);
+    else if (below) ({ doc, glyphs, widthOf } = await layOut(kept));
+    const tail = below?.items.filter(([t]) => t >= split) ?? [];
+    const [tailTop, tailBottom] = [Math.min(...tail.map(([t]) => t)), Math.max(...tail.map(([, b]) => b))];
+    // on a page without a background, light text of its own takes the colour behind it along, and so does what's below
     const { color } = para;
     const isLight = color.length === 4 ? color.every((v) => v < 0.4) : color.every((v) => v > 0.6);
-    const paper = isLight ? paperColor(removed, para.pageIndex, Rect.transform(para.rect, Matrix.invert(m))) : null;
-    const addPage = () => {
-      const page = insertPageLike(doc, doc.getPage(para.pageIndex), para.pageIndex + 1 + added.length);
-      if (paper) page.drawRectangle({ x, y, width, height, color: rgb(...paper) });
-      added.push(page);
-    };
+    const behind = starts.length && isLight ? Rect.transform(para.rect, Matrix.invert(m)) : tail.length ? [x0, tailTop, x1, tailBottom] : null;
+    const newPage = await pagesLike(doc, bytes, para.pageIndex, () => behind && paperColor(kept, para.pageIndex, behind));
+    const addPage = () => added.push(newPage(para.pageIndex + 1 + added.length));
     starts.forEach(addPage);
-    if (block) {
-      const [x0, cut, x1, floor] = below.rect;
-      if (split > cut) await place(doc.getPage(para.pageIndex), block.block, [x0, cut, x1, split], moveBy(grownBy));
+    if (below) {
       // the rest goes under the paragraph's last lines, spaced as before if there's room for that, or on top of a new page
-      const tail = below.items.filter(([t]) => t >= split);
-      const [tailTop, tailBottom] = [Math.min(...tail.map(([t]) => t)), Math.max(...tail.map(([, b]) => b))];
       let startsAt = layout.contentTop;
       if (starts.length) {
         const lastBaseline = layout.contentTop + layout.ascent + drops.at(-1) - drops[starts.at(-1)];
@@ -514,10 +571,10 @@ export async function replaceParagraph(bytes, para, content, { allowOverflow = t
         addPage();
       }
       const target = added.at(-1);
-      await place(target, block.block, [x0, split, x1, floor], moveBy(startsAt - tailTop));
+      await place(target, block, over, moveBy(startsAt - tailTop));
       movedBy = (box) => {
-        if (inBlock(box, [x0, split, x1, floor])) return { page: target, down: startsAt - tailTop };
-        return inBlock(box, [x0, cut, x1, split]) ? { page: doc.getPage(para.pageIndex), down: grownBy } : null;
+        if (inBlock(box, over)) return { page: target, down: startsAt - tailTop };
+        return inBlock(box, staying) ? { page: doc.getPage(para.pageIndex), down: grownBy } : null;
       };
     }
   }
@@ -578,7 +635,7 @@ export async function replaceParagraph(bytes, para, content, { allowOverflow = t
     });
   });
   putAnnotsBack(doc, { page: doc.getPage(para.pageIndex), para, text, written, movedBy, linkAt: links ? linkAt : null });
-  const out = await doc.save();
+  const out = await saveDoc(doc);
   // side by side columns keep a page of their own: their text would push the other columns down too
   if (!plan || !layout.alone) return { ...summary, bytes: out };
   const { bytes: flowed, newPage, lastPage } = await runOn(out, para.pageIndex + added.length);

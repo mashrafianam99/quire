@@ -3,6 +3,7 @@
 import * as mupdf from "mupdf";
 import { PDFDocument, StandardFonts, rgb } from "pdf-lib";
 import { docxToHtml } from "./docx.js";
+import { bytesOf, once, openDocument } from "./mupdf-memory.js";
 
 const BODY_EM = 11; // pt; the HTML sets its own sizes, this is only MuPDF's base for "em"
 
@@ -48,21 +49,18 @@ export async function docxToPdf(bytes) {
     throw new Error("This Word file couldn't be read. Is it a .docx (not an older .doc)?");
   }
   const out = new mupdf.Buffer();
-  const writer = new mupdf.DocumentWriter(out, "pdf", "compress");
-  for (const piece of converted.html) {
-    const html = mupdf.Document.openDocument(new TextEncoder().encode(piece), "application/xhtml+xml");
-    try {
-      html.layout(converted.page.width, converted.page.height, BODY_EM);
-      for (let i = 0; i < html.countPages(); i++) {
-        const page = html.loadPage(i);
-        const device = writer.beginPage(page.getBounds());
-        page.run(device, mupdf.Matrix.identity);
-        writer.endPage();
-      }
-    } finally {
-      html.destroy();
+  once(new mupdf.DocumentWriter(out, "pdf", "compress"), (writer) => {
+    for (const piece of converted.html) {
+      once(openDocument(new TextEncoder().encode(piece), "application/xhtml+xml"), (html) => {
+        html.layout(converted.page.width, converted.page.height, BODY_EM);
+        for (let i = 0; i < html.countPages(); i++) {
+          const page = html.loadPage(i);
+          once(writer.beginPage(page.getBounds()), (device) => page.run(device, mupdf.Matrix.identity));
+          writer.endPage();
+        }
+      });
     }
-  }
-  writer.close();
-  return stampBands(out.asUint8Array().slice(), converted);
+    writer.close();
+  });
+  return stampBands(bytesOf(out), converted);
 }

@@ -1,11 +1,12 @@
-// List markers at the start of a paragraph ("•", "3.", "b)", "iv."): reading them and counting on. Shared by
+// List markers at the start of a paragraph ("•", "3.", "b)", "(iv)"): reading them and counting on. Shared by
 // the edit box and the PDF code, so it must not import MuPDF.
 
 // (\uf000-\uf0ff: the bullets Word writes in Symbol and Wingdings)
-const BULLET = "[•●○▪◦‣■□–\\-*➢✓✔❖\\uf000-\\uf0ff]";
-export const LIST_MARKER = new RegExp(`^\\s*(${BULLET}|\\d{1,3}[.)]|[a-zA-Z][.)]|[ivx]{2,5}[.)]|[IVX]{2,5}[.)])\\s`);
+const BULLET = "[•●○▪◦‣■□–\\-*➢✓✔❖\\uf000-\\uf0ff]|§(?=\\s+\\D)"; // (a "§" that isn't followed by a number is a square of Wingdings, as PowerPoint writes it)
+const COUNT = "\\d{1,3}|[a-zA-Z]|[ivx]{2,5}|[IVX]{2,5}";
+export const LIST_MARKER = new RegExp(`^\\s*(${BULLET}|(?:${COUNT})[.)]|\\((?:${COUNT})\\))\\s`);
 /** A bullet or number standing on its own (a "-" or "*" may be a table cell's "nothing"). */
-export const LONE_MARKER = /^\s*([•●○▪◦‣■□➢✓✔❖\uf000-\uf0ff]|\d{1,3}[.)])\s*$/;
+export const LONE_MARKER = /^\s*([•●○▪◦‣■□➢✓✔❖§\uf000-\uf0ff]|\d{1,3}[.)])\s*$/;
 
 const ROMAN = [["x", 10], ["ix", 9], ["v", 5], ["iv", 4], ["i", 1]];
 const toRoman = (n) => ROMAN.reduce(([out, left], [sign, value]) => [out + sign.repeat(Math.floor(left / value)), left % value], ["", n])[0];
@@ -23,7 +24,7 @@ export function markerOf(text) {
   const found = text.match(LIST_MARKER);
   if (!found) return null;
   const label = found[1];
-  const body = label.slice(0, -1);
+  const body = label.replace(/[().]/g, "");
   const length = text.length - text.slice(found[0].length).trimStart().length;
   if (label.length === 1) return { length, label, kind: "bullet", value: null };
   if (/^\d/.test(body)) return { length, label, kind: "number", value: Number(body) };
@@ -35,7 +36,7 @@ export function markerOf(text) {
 export function labelFor({ label, kind }, value) {
   if (kind === "bullet" || value < 1 || (kind === "letter" && value > 26)) return label;
   const body = kind === "number" ? String(value) : kind === "roman" ? toRoman(value) : String.fromCharCode(96 + value);
-  return (/[A-Z]/.test(label) ? body.toUpperCase() : body) + label.at(-1);
+  return label.replace(/[^().]+/, () => (/[A-Z]/.test(label) ? body.toUpperCase() : body));
 }
 
 /** Runs of a list item with the marker's label replaced; its look stays. */

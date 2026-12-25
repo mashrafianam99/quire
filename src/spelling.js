@@ -47,7 +47,7 @@ function lacksDouble(word, stem) {
 export function wordsIn(text) {
   const out = [];
   for (const m of text.matchAll(/\S+/g)) {
-    if (/[\d_@\\/<>=+*|~^$%#&{}[\]]|\w\.\w|\w\(/.test(m[0])) continue;
+    if (/[\d_@\\/<>=+*|~^$%#&{}[\]\p{Co}\ufffd]|\w\.\w|\w\(/u.test(m[0])) continue; // (the last two: a letter the PDF has no text for)
     for (const w of m[0].matchAll(/\p{L}+(?:['’]\p{L}+)*/gu)) {
       // shortcut: a capitalised word may be a name, so it's only marked when it's a well-known mistake
       if (w[0].length < 3 || /[^a-z'’]/.test(w[0].slice(1)) || !/^[A-Za-z]/.test(w[0])) continue;

@@ -1,4 +1,6 @@
 // Several paragraphs edited together. Shared by the edit box and the PDF code, so it must not import MuPDF.
+import { diffWords } from "./diff.js";
+import { UNNAMED } from "./fontnames.js";
 
 /**
  * `paras` with one list of styles between them, so words can move from one to another: every run's `style`
@@ -26,6 +28,53 @@ export function forMore(edits, before, after) {
     const blocks = edits[before.findIndex((p) => p.plain === para.plain)];
     return blocks?.map((b) => ({ ...b, runs: b.runs.map((r) => ({ ...r, style: styleNow(r.style) })) })) ?? null;
   });
+}
+
+/** Whether a paragraph still has the lines it had: letters that got names can make list items of one text. */
+export const hasSameLines = (before, after) => String(before.starts) === String(after?.starts);
+
+const wordsIn = (text) => text.match(/\s+|\S+/g) ?? [];
+
+/** Which characters (as numbers) of `now`, an edited `was`, were there before: those of the words that stayed, and the ends of changed ones when half of the old word is still in them. */
+// shortcut: a word typed over one much like it counts as that word changed. Track what's typed if that matters
+function keptIn(was, now) {
+  const [before, after] = [was, now].map(wordsIn);
+  const kept = new Set();
+  let [at, old, fresh] = [0, [], []];
+  const endChange = () => {
+    const most = Math.min(old.length, fresh.length);
+    let [start, end] = [0, 0];
+    while (start < most && old[start] === fresh[start]) start++;
+    while (end < most - start && old.at(-end - 1) === fresh.at(-end - 1)) end++;
+    if ((start + end) * 2 >= old.length) fresh.forEach((_, i) => { if (i < start || i >= fresh.length - end) kept.add(at + i); });
+    [at, old, fresh] = [at + fresh.length, [], []];
+  };
+  for (const { op, a, b } of diffWords(before, after)) {
+    if (op === "-") old.push(...before[a]);
+    else if (op === "+") fresh.push(...after[b]);
+    else {
+      endChange();
+      for (const _ of after[b]) kept.add(at++);
+    }
+  }
+  endChange();
+  return kept;
+}
+
+/** Edits of `paras`, which share styles, with the text that letters in them got: `names` as from suggestLetters. What was typed stays as it is. */
+export function withNames(edits, paras, names) {
+  const [{ styles }] = paras;
+  const textOf = (blocks) => blocks.flatMap((b) => b.runs.map((r) => r.text)).join("");
+  const kept = keptIn(textOf(paras.filter((_, i) => edits[i])), textOf(edits.flatMap((blocks) => blocks ?? [])));
+  let at = 0;
+  const named = ({ text, style }) => {
+    const own = names.filter(({ rawName }) => rawName === styles[style].font.rawName);
+    return [...text].map((c) => {
+      const isKept = kept.has(at++);
+      return own.find(({ given, glyph }) => (given ? isKept && c === given : c === String.fromCodePoint(UNNAMED + glyph)))?.is ?? c;
+    }).join("");
+  };
+  return edits.map((blocks) => blocks?.map((b) => ({ ...b, runs: b.runs.map((r) => ({ ...r, text: named(r) })) })) ?? null);
 }
 
 const topOf = (p) => p.layout.firstPage[1];

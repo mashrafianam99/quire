@@ -11,7 +11,7 @@ const ADDED = "quire-words"; // localStorage: the words the user added
 const PAUSE = 300; // ms
 
 let spelling = null; // a promise, once needed
-function loadSpelling() {
+export function loadSpelling() {
   spelling ??= loadShard("words").then((list) => {
     const made = createSpelling(list);
     for (const word of added()) made.accept(word);

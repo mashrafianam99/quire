@@ -408,6 +408,14 @@ button, input { font: inherit; color: inherit; }
 .text-edit-bar .spell-row { width: 0; min-width: 100%; display: flex; flex-wrap: wrap; align-items: center; gap: 2px; font-size: 13px; }
 .text-edit-bar .spell-row[hidden] { display: none; }
 .text-edit-bar .spell-row .suggestion { font-weight: 600; }
+.text-edit-bar .letters-row { width: 0; min-width: 100%; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin: 2px 0 0; font-size: 13px; }
+.text-edit-bar .letters-row[hidden] { display: none; }
+.text-edit-bar .letters-row label { display: flex; align-items: center; gap: 4px; }
+.text-edit-bar .letters-row span { min-width: 14px; text-align: center; font-size: 18px; }
+.text-edit-bar .letters-row input { /* a font in which l, I and 1 differ */
+  width: 34px; height: 26px; box-sizing: border-box; padding: 0; text-align: center; border: 1px solid var(--border); border-radius: 4px;
+  background: var(--surface-2); color: inherit; font: 15px/1 Consolas, ui-monospace, monospace;
+}
 .text-edit-bar .link-row { width: 0; min-width: 100%; display: flex; flex-wrap: wrap; align-items: center; gap: 4px; margin: 2px 0 0; }
 .text-edit-bar .link-row input {
   flex: 1 1 200px; height: 28px; box-sizing: border-box; padding: 0 8px; border: 1px solid var(--border); border-radius: 4px;

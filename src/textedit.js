@@ -13,9 +13,9 @@ import {
   WRAP_SLACK, blockAt, blocksOf, breakLine, fill, isEmptyItem, layBlocks, linkedRuns, newItem, offsetIn, positionIn, readBox, renumber, restyle, tidy,
 } from "./textedit-box.js";
 import { createHistory, selectAgain, selectionIn } from "./textedit-history.js";
-import { between, forMore, withSharedStyles } from "./textedit-group.js";
+import { between, forMore, withNames, withSharedStyles } from "./textedit-group.js";
 import { caretAt, createSelection, selectionBetween } from "./textedit-select.js";
-import { familiesOf } from "./fontnames.js";
+import { UNNAMED_LETTER, familiesOf } from "./fontnames.js";
 
 const BOX_PADDING = 2; // px, as in styles.css; the text itself starts exactly at the column
 const MUPDF_NAME_MAX = 31; // MuPDF, which names the fonts here, cuts names to this length
@@ -33,14 +33,17 @@ function select(box, from, to = from) {
 /**
  * @param {ReturnType<import("./viewer.js").createViewer>} viewer
  * @param {HTMLElement} container the scrolling viewer element
- * @param {{find: (pageIndex: number, point: number[], opts: {canAdd: boolean}) => Promise<object|null>,
- *          findAll: (pageIndex: number) => Promise<object[]>,
- *          commit: (paras: object[], edit: {edits: (object[]|null)[], move: number[], close: boolean}, opts: {force: boolean}) =>
- *            Promise<{overflowLines?: number, retype?: boolean}|undefined>,
+ * @param {{find: (pageIndex: number, point: number[], opts: {canAdd: "anywhere"|"cell"|null}) => Promise<object|null>,
+ *          findAll: (pageIndex: number) => Promise<object[]>, suggest: (paras: object[]) => Promise<object[]>,
+ *          name: (paras: object[], names: object[], options: {isTyped: boolean}) => Promise<object[]|null>,
+ *          commit: (paras: object[], edit: {edits: (object[]|null)[], move: number[], close: boolean, row: "add"|"delete"|null}, opts: {force: boolean}) =>
+ *            Promise<{overflowLines?: number, retype?: boolean, place?: {pageIndex: number, point: number[]}}|undefined>,
  *          onChange: () => void, onNote: (text: string) => void}} hooks find: the paragraph at a point (with the document's `bytes`), or an
- *   empty new one where there's none and `canAdd`; findAll: every paragraph of a page; commit: `edits` as in textedit-several.js
+ *   empty new one where there's none and `canAdd` ("cell": only in an empty cell of a table); findAll: every paragraph of a page; suggest: which letters those
+ *   without text are (suggestLetters); name: write these names, and return the paragraphs as they're read then; commit: `edits`, `row` and
+ *   `place` as in textedit-several.js
  */
-export function createTextEditor(viewer, container, { find, findAll, commit, onChange, onNote }) {
+export function createTextEditor(viewer, container, { find, findAll, suggest, name, commit, onChange, onNote }) {
   showBangla();
   let active = false;
   let editing = null; // {paras, pageNumber, box, bar, move, original: each paragraph's edit as opened (JSON), to spot "no change"}
@@ -107,7 +110,8 @@ export function createTextEditor(viewer, container, { find, findAll, commit, onC
   /** What became of each paragraph, null for one that's as it was. */
   const editsOf = ({ box, paras, original }) => readBox(box, paras).map((blocks, i) => (JSON.stringify(blocks) === original[i] ? null : blocks));
 
-  async function finish(apply, { remove = false } = {}) {
+  /** Close the box; with `apply` what was typed is written, or with `remove` the text deleted. `row`: a row is added to its table too, or deleted. */
+  async function finish(apply, { remove = false, row = null } = {}) {
     if (!editing) return;
     // a size typed but not confirmed yet counts too: leaving the field sets it
     if (apply && !remove && editing.bar.bar.contains(document.activeElement)) document.activeElement.blur();
@@ -117,17 +121,21 @@ export function createTextEditor(viewer, container, { find, findAll, commit, onC
     const nothingTyped = paras[0].isNew && (remove || isBlank(editing));
     const { refusedKey } = editing;
     close();
-    if (apply && !nothingTyped && (moved || edits.some(Boolean))) await send(paras, pageNumber, { edits, move, refusedKey });
+    if (!apply) return;
+    if (row) await send(paras, pageNumber, { edits: nothingTyped ? paras.map(() => null) : edits, move, refusedKey, row });
+    else if (!nothingTyped && (moved || edits.some(Boolean))) await send(paras, pageNumber, { edits, move, refusedKey });
   }
 
-  /** Have the edit written; what's refused opens again as it was typed. */
-  async function send(paras, pageNumber, { edits, move, refusedKey = null }) {
+  /** Have the edit written; what's refused opens again as it was typed, and after adding a row its first cell opens. */
+  async function send(paras, pageNumber, { edits, move, refusedKey = null, row = null }) {
     const key = JSON.stringify([edits, move]);
-    // A second apply of the same too-long text means "place it anyway". What's left closes up, but one deleted paragraph leaves its place empty.
-    const result = await commit(paras, { edits, move, close: paras.length > 1 || paras[0].layout.itemLeft !== null }, { force: refusedKey === key });
+    // A second apply of the same too-long text means "place it anyway". What's left closes up, but one deleted paragraph outside a table leaves its place empty.
+    const { itemLeft, cell } = paras[0].layout;
+    const result = await commit(paras, { edits, move, row, close: Boolean(paras.length > 1 || itemLeft !== null || cell) }, { force: refusedKey === key });
     if ((result?.overflowLines || result?.retype) && active && !editing) {
       open(paras, pageNumber, { edits, move, refusedKey: result.retype ? null : key });
     }
+    if (result?.place && active) await pick(result.place.pageIndex + 1, result.place.point);
   }
 
   /** Let `handle` drag the text (dropping it applies), or nudge it with the arrow keys. */
@@ -194,13 +202,17 @@ export function createTextEditor(viewer, container, { find, findAll, commit, onC
     box.style.setProperty("--size", String(para.size));
     box.style.setProperty("--own-font", "0");
     fill(box, paras);
+    const { cell } = para.layout;
+    const isOneRow = paras.every(({ layout: { cell: c } }) => c?.remove && String(c.cells) === String(cell.cells) && c.rect[3] === cell.rect[3]);
     const show = () => { restyle(box, paras, faces); layBlocks(box, paras); if (editing?.box === box) placeBar(editing); };
-    showFaces(para, () => { if (editing?.box === box) show(); });
+    const facesShown = showFaces(para, () => { if (editing?.box === box) show(); });
     const bar = createTextBar(box, paras, {
       onLook: () => { show(); history.add(); },
       onDelete: () => finish(true, { remove: true }),
       onClose: finish,
       onMore: para.isNew || !Number.isFinite(para.layout.right) ? null : () => extend(null),
+      onRow: isOneRow ? (row) => finish(true, { row }) : null,
+      onNames: nameLetters,
       onCopyStyle: async (style) => {
         await finish(true);
         if (active && !editing) paint(style); // (after it: a written edit opens the document again, which ends this)
@@ -256,9 +268,27 @@ export function createTextEditor(viewer, container, { find, findAll, commit, onC
     editing.move = move;
     if (edits) { fill(box, paras, edits); renumber(box, paras); place(); show(); } // opened again
     history.add(); // the look it opens with
+    if (paras.some(({ text }) => UNNAMED_LETTER.test(text))) askNames(editing, facesShown);
     box.focus();
     if (edits && from[0] === 0 && from[1] === found[0].caret) select(box, [paras.length - 1, Infinity]);
     else select(box, from, to);
+  }
+
+  /** Ask which letters those without text are. */
+  async function askNames({ paras, box, bar }, facesShown) {
+    const letters = await suggest(paras);
+    await facesShown;
+    if (editing?.box === box) bar.ask(letters.map((letter) => ({ ...letter, families: faces(letter.rawName) })));
+  }
+
+  /** Give letters the text the user says they are, and open the same paragraphs again with what was typed: it can use these letters now. */
+  async function nameLetters(names) {
+    if (!names.length) return;
+    const { paras, pageNumber, move } = editing;
+    const edits = editsOf(editing);
+    close();
+    const found = await name(paras, names, { isTyped: edits.some(Boolean) }); // nothing when it failed: then what was typed is still there, as it was
+    if (active && !editing) open(found ?? paras, pageNumber, { edits: edits.some(Boolean) ? withNames(edits, paras, found ? names : []) : null, move });
   }
 
   /** The block the caret is in, and how far into it; null while words are selected. */
@@ -357,8 +387,9 @@ export function createTextEditor(viewer, container, { find, findAll, commit, onC
   let picks = 0;
   async function pick(pageNumber, point) {
     const mine = ++picks;
-    // a click that ends an edit only does that, unless it's on other text
-    const canAdd = !painter && (!editing || (editing.paras[0].isNew && isBlank(editing)));
+    // a click that ends an edit only does that, unless it's on other text or in an empty cell
+    const isFree = !editing || (editing.paras[0].isNew && isBlank(editing));
+    const canAdd = painter ? null : isFree ? "anywhere" : "cell";
     await finish(true); // clicking another paragraph applies the open edit first
     if (editing) return; // that edit didn't fit and was reopened; settle it first
     const para = await find(pageNumber - 1, point, { canAdd });
@@ -433,7 +464,10 @@ export function createTextEditor(viewer, container, { find, findAll, commit, onC
 
   // pdf.js removes unknown children of a page when it re-renders it (e.g. on zoom)
   viewer.eventBus.on("pagerendered", ({ pageNumber }) => {
-    if (editing?.pageNumber === pageNumber) { place(); editing.box.focus(); }
+    if (editing?.pageNumber !== pageNumber) return;
+    place();
+    editing.box.style.background = viewer.backgroundOf(pageNumber, editing.paras[0].rect); // (it may have opened before the page was drawn)
+    editing.box.focus();
   });
 
   return {

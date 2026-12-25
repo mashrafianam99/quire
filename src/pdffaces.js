@@ -1,33 +1,9 @@
 // The PDF's own fonts for the text edit box. pdf.js turns every embedded font (Type 1, CFF, TrueType) into one
 // a browser can use, but may map a letter to a ligature that starts with it ("t" drawn as "ti"). The page's
 // drawing says which glyph is which letter, so each font gets a letter map made from that.
-import { withLetterMap } from "./fontmap.js";
-import { BANGLA_LETTER } from "./fontnames.js";
+import { lettersDrawn, withLetterMap } from "./fontmap.js";
 import { pdfjsLib } from "./pdfjs-global.js";
 import { loadPdf } from "./viewer.js";
-
-const { OPS } = pdfjsLib;
-
-/** Which glyph of which font each letter on the page is drawn with: font -> letter -> pdf.js's private code for it. */
-function lettersDrawn({ fnArray, argsArray }) {
-  const fonts = new Map();
-  let font = null;
-  const saved = [];
-  fnArray.forEach((fn, i) => {
-    if (fn === OPS.save) saved.push(font);
-    else if (fn === OPS.restore) font = saved.pop() ?? font;
-    else if (fn === OPS.setFont) [font] = argsArray[i];
-    else if (fn === OPS.showText && font) {
-      if (!fonts.has(font)) fonts.set(font, new Map());
-      const letters = fonts.get(font);
-      for (const glyph of argsArray[i][0]) {
-        if (glyph?.isInFont !== false && glyph?.fontChar && [...(glyph.unicode ?? "")].length === 1
-          && !BANGLA_LETTER.test(glyph.unicode)) letters.set(glyph.unicode.codePointAt(0), glyph.fontChar.codePointAt(0));
-      }
-    }
-  });
-  return fonts;
-}
 
 let made = 0;
 
@@ -43,7 +19,7 @@ export async function loadPageFaces(bytes, pageIndex) {
   const faces = [];
   try {
     const page = await (await task.promise).getPage(pageIndex + 1);
-    for (const [id, letters] of lettersDrawn(await page.getOperatorList())) {
+    for (const [id, letters] of lettersDrawn(await page.getOperatorList(), pdfjsLib.OPS)) {
       const font = await new Promise((resolve) => page.commonObjs.get(id, resolve));
       if (!font?.data || font.isType3Font || !letters.size) continue;
       try {

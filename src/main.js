@@ -5,6 +5,8 @@ import { askForSignature } from "./signature.js";
 import { printPdf } from "./print.js";
 import { createRedactor } from "./redact.js";
 import { createTextEditor } from "./textedit.js";
+import { hasSameLines } from "./textedit-group.js";
+import { loadSpelling } from "./textedit-spell.js";
 import { createPictureEditor } from "./picture-ui.js";
 import { createReplacer, signature } from "./findreplace-ui.js";
 import { createDefiner } from "./define.js";
@@ -634,7 +636,8 @@ const textEditor = createTextEditor(viewer, $("#viewer"), {
         const picture = await (await loadPictures()).findPicture(bytes, pageIndex, point);
         if (picture && !picture.isBackground) { pictureEditor.open({ ...picture, tab, bytes }); return; }
       }
-      const para = text ?? (canAdd && !hadPicture ? newParagraph(bytes, pageIndex, point) : null);
+      const added = !text && canAdd && !hadPicture ? newParagraph(bytes, pageIndex, point) : null;
+      const para = text ?? (canAdd === "cell" && !added?.layout.cell ? null : added);
       if (!para) return;
       if (para.isPicture) toast("This page is a picture. To change the words in it, use Tools → Recognize text first; what you type here is added on top.");
       found = { ...para, tab, bytes }; // replace exactly what was read
@@ -652,7 +655,27 @@ const textEditor = createTextEditor(viewer, $("#viewer"), {
     });
     return found;
   },
-  commit: (paras, { edits, move, close }, { force }) => serial(async () => {
+  async suggest(paras) {
+    const [{ suggestLetters }, spelling] = await Promise.all([import("./lettershapes.js"), loadSpelling().catch(() => null)]); // (without the words it goes by the shapes alone)
+    return suggestLetters(paras[0].bytes, paras, spelling?.isKnown);
+  },
+  name: (paras, names, { isTyped }) => serial(async () => {
+    const [{ tab, bytes, pageIndex }] = paras;
+    if (tab !== active) return null;
+    const [{ findParagraph }, { nameLetters }] = await Promise.all([loadTextEdit(), import("./textedit-fonts.js")]);
+    const named = nameLetters(bytes, pageIndex, names);
+    const found = paras.map(({ point }) => findParagraph(named, pageIndex, point));
+    if (!found.every((now, i) => now && (!isTyped || hasSameLines(paras[i], now)))) {
+      toast("With these letters this text is a list, which what you typed doesn't fit. Apply what you typed first, then click the text again.");
+      return null;
+    }
+    changeBytes(tab, bytes, named);
+    await activateNow(tab, { keepView: true });
+    textEditor.start(); // reopening the document ended the mode
+    toast("These letters have their text now, so they can be searched, copied and typed.");
+    return found.map((now) => ({ ...now, tab, bytes: named }));
+  }),
+  commit: (paras, { edits, move, close, row }, { force }) => serial(async () => {
     const [para] = paras;
     if (para.tab !== active) return undefined; // the tab changed meanwhile; drop the edit
     const { replaceParagraphs } = await import("./textedit-several.js");
@@ -664,7 +687,7 @@ const textEditor = createTextEditor(viewer, $("#viewer"), {
     }
     try {
       result = await replaceParagraphs(para.bytes, paras, edits,
-        { allowOverflow: force || para.isNew === true, move, close }); // new text goes exactly where it was put
+        { allowOverflow: force || (para.isNew === true && !para.layout.cell), move, close, row }); // new text goes exactly where it was put; in a table its row makes room
     } catch (err) {
       if (!err.unsupported) throw err;
       toast(err.message);
@@ -672,7 +695,8 @@ const textEditor = createTextEditor(viewer, $("#viewer"), {
     }
     if (!result.bytes) {
       const n = result.overflowLines;
-      toast(`This needs about ${n} more line${n === 1 ? "" : "s"} than there's room for, and it can't continue on a new page here (it's inside a box, or the page is turned). `
+      toast(`${paras.some((p) => p.layout.cell) ? "Its row in the table can't get that tall here."
+        : `This needs about ${n} more line${n === 1 ? "" : "s"} than there's room for, and it can't continue on a new page here (it's inside a box, or the page is turned).`} `
         + "Shorten it, or apply it again to place it anyway (it will overlap the text below).");
       return { overflowLines: n };
     }
@@ -685,7 +709,7 @@ const textEditor = createTextEditor(viewer, $("#viewer"), {
     if (lastPage !== null && newPage !== null && newPage <= lastPage) {
       notes.push(`It didn't all fit, so the rest continues on page ${next} and the pages after it.`);
     } else if (lastPage !== null) {
-      notes.push(`It didn't all fit, so the text runs on into page ${next}${lastPage + 1 > next ? `, which moves the text on the pages up to ${lastPage + 1}` : ""}`
+      notes.push(`It didn't all fit, so the rest runs on into page ${next}${lastPage + 1 > next ? `, which moves the text on the pages up to ${lastPage + 1}` : ""}`
         + `${newPage !== null ? `; the rest is on a new page ${newPage + 1}` : ""}.`);
     } else if (newPage !== null) notes.push(`It didn't all fit, so the rest continues on a new page ${newPage + 1}.`);
     if (result.overflows) notes.push("The text may now overlap what's below it.");
@@ -696,7 +720,7 @@ const textEditor = createTextEditor(viewer, $("#viewer"), {
     }
     if (notes.length) toast(notes.join(" "));
     else if (count >= SLOW_EDIT) $("#toast").hidden = true;
-    return undefined;
+    return { place: result.place };
   }),
   onNote: toast,
   onChange: () => {

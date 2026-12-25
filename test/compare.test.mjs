@@ -2,7 +2,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { PDFDocument, StandardFonts, rgb } from "pdf-lib";
 import * as mupdf from "mupdf";
-import { diffWords, compareDocuments, buildReport } from "../src/compare.js";
+import { compareDocuments, buildReport } from "../src/compare.js";
+import { diffWords } from "../src/diff.js";
 
 const ops = (a, b) => diffWords(a, b).map(({ op, a: i, b: j }) => `${op}${op === "+" ? b[j] : a[i]}`).join(" ");
 
