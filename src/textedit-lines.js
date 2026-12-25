@@ -6,7 +6,7 @@ import { LONE_MARKER } from "./lists.js";
 import { bytesOf, freeing, listen, once, openDocument } from "./mupdf-memory.js";
 import { markKey } from "./textedit-marks.js";
 
-const { Matrix } = mupdf;
+const { Matrix, Rect } = mupdf;
 export const HANG_MAX = 4;       // a list item's text may start up to 4 font sizes right of its marker
 const JOIN_GAP = 1.2;            // pieces on one baseline closer than this (font sizes) are one line; wider gaps are table cells...
 const COLUMN_GAP = 0.9;          // ...or already this wide, where the lines near it start as well: columns that nearly touch
@@ -59,9 +59,86 @@ function asHighAsLetters(quad, [x, y], size) {
   return [...at(left, bottom, above), ...at(right, end, above), ...at(left, bottom, -below), ...at(right, end, -below)];
 }
 
+const OFF = 0.01; // pt; how differently a letter's place may be read
+const keyOf = ([x, y]) => `${Math.round(x * 10)} ${Math.round(y * 10)}`;
+/** The keys of a place, among them that of any place at most OFF away. */
+const keysOf = ([x, y]) => new Set([-OFF, OFF].flatMap((dx) => [-OFF, OFF].map((dy) => keyOf([x + dx, y + dy]))));
+
+/** Whether `text` is one letter of a font that draws its letters itself (Type 3). */
+function isDrawnLetter(text) {
+  const fonts = [];
+  text.walk(freeing({ showGlyph(font) { fonts.push(font.getName()); } }));
+  return fonts.length === 1 && fonts[0].startsWith("Type3 (");
+}
+
 /**
- * Visual lines and image boxes of a page in MuPDF page space (top-left origin, y down). `tellApart` gets the letters the PDF has no
- * text for (\ufffd), if there are any, and may give them another `c`. `text`, the page's StructuredText, is freed.
+ * Tells `onText(text, ctm, isHidden)` about all the text a page draws. `isHidden`: its letters aren't drawn themselves. They're invisible or
+ * see-through, as text recognition lays words over a scan, or only cut a shape out of a gradient, as browsers write a heading that shows as one.
+ * `onDrawn({box, isPicture})` is told what else shows: pictures, what's filled, and gradients (as if they were all over the page).
+ * shortcut: words under a picture count as seen, since many show through it; tell the others apart when a scan with its words under it turns up
+ */
+function listenToText(page, onText, onDrawn) {
+  const bounds = page.getBounds();
+  let masks = 0; // how many it's in
+  let hasShape = false; // whether anything smaller than the page was drawn since the last text
+  const text = (t, ctm, isHidden) => { onText(t, ctm, isHidden || masks > 0); hasShape = false; };
+  const drawn = (box, isPicture = false) => {
+    hasShape ||= !coversPage(box, bounds);
+    if (!masks) onDrawn({ box, isPicture });
+  };
+  const picture = (image, ctm) => drawn(Rect.transform([0, 0, 1, 1], ctm), true);
+  listen({
+    fillText(t, ctm, cs, color, alpha) { text(t, ctm, alpha === 0); },
+    strokeText(t, stroke, ctm, cs, color, alpha) { text(t, ctm, alpha === 0); },
+    clipText(t, ctm) { text(t, ctm, false); },
+    clipStrokeText(t, stroke, ctm) { text(t, ctm, false); },
+    ignoreText(t, ctm) { text(t, ctm, !(hasShape && isDrawnLetter(t))); }, // (MuPDF draws some of those shape by shape, and then tells about the letter as invisible)
+    beginMask() { masks++; },
+    endMask() { masks--; },
+    ...(onDrawn && {
+      fillPath(path, evenOdd, ctm) { drawn(path.getBounds(null, ctm)); }, strokePath() { hasShape = true; },
+      fillShade() { drawn(bounds); }, fillImage: picture, fillImageMask: picture,
+    }),
+  }, (device) => page.runPageContents(device, Matrix.identity));
+}
+
+/** What tells a page's hidden words (see listenToText): {places: key -> whether the letter there is hidden, drawn: what else shows, the last on top}. Null when it has none. */
+function hiddenOn(page) {
+  let isAny = false; // (a quick look, without what else is drawn: most pages have none)
+  listenToText(page, (text, ctm, isHidden) => { isAny ||= isHidden; });
+  if (!isAny) return null;
+  const places = new Map();
+  const drawn = [];
+  listenToText(page, (text, ctm, isHidden) => text.walk(freeing({
+    // (some draw the same words twice: those show)
+    showGlyph(font, trm) { for (const key of keysOf(apply(ctm, [trm[4], trm[5]]))) places.set(key, isHidden && places.get(key) !== false); },
+  })), (thing) => drawn.push(thing));
+  return { places, drawn };
+}
+
+/** A line's pieces that show and those that are hidden, as {...line, isHidden}. A space, or a letter that isn't found, is like the one before it. */
+function splitHidden(line, places) {
+  const known = line.chars.map((ch) => (ch.c.trim() ? places.get(keyOf(ch.origin)) : undefined));
+  let isHidden = known.find((is) => is !== undefined) ?? false;
+  const pieces = [{ ...line, isHidden, chars: [] }];
+  line.chars.forEach((ch, i) => {
+    if ((known[i] ?? isHidden) !== isHidden) { isHidden = known[i]; pieces.push({ ...line, isHidden, chars: [] }); }
+    pieces.at(-1).chars.push(ch);
+  });
+  return pieces.length > 1 ? pieces.map((l) => ({ ...l, bbox: boxAround(l.chars) })) : pieces;
+}
+
+/** The box of the picture that a hidden line's words are in, or null when something else shows there. */
+function pictureAt({ bbox: [x0, y0, x1, y1] }, drawn) {
+  const [x, y] = [(x0 + x1) / 2, (y0 + y1) / 2];
+  const shown = drawn.findLast(({ box: [a, b, c, d] }) => x > a && x < c && y > b && y < d);
+  return shown?.isPicture ? shown.box : null;
+}
+
+/**
+ * Visual lines and image boxes of a page in MuPDF page space (top-left origin, y down). `hidden` are the lines whose letters aren't drawn (see
+ * listenToText), which can't be edited: something else shows there, and `on` is its box if that's a picture. `tellApart` gets the letters the PDF
+ * has no text for (\ufffd), if there are any, and may give them another `c`. `text`, the page's StructuredText, is freed.
  */
 export function readPage(page, tellApart = () => {}, text = page.toStructuredText("preserve-whitespace,preserve-images")) {
   const raw = [];
@@ -86,8 +163,15 @@ export function readPage(page, tellApart = () => {}, text = page.toStructuredTex
   // (Bangla is set in another font when it's edited, so its shapes can't be kept)
   const nameless = raw.filter((l) => !l.chars.some((ch) => BANGLA_LETTER.test(ch.c))).flatMap((l) => l.chars).filter((ch) => ch.c === "\ufffd");
   if (nameless.length) tellApart(nameless);
-  return { lines: mergeBaselines(raw.map(finishLine)), images };
+  const hiding = hiddenOn(page);
+  if (!hiding) return { lines: mergeBaselines(raw.map(finishLine)), hidden: [], images };
+  const pieces = raw.flatMap((l) => splitHidden(l, hiding.places));
+  const [lines, hidden] = [false, true].map((is) => mergeBaselines(pieces.filter((l) => l.isHidden === is).map(finishLine)));
+  return { lines, hidden: hidden.map((l) => ({ ...l, on: pictureAt(l, hiding.drawn) })), images };
 }
+
+/** Whether a page with these `lines`, hidden ones among them, is a scan with its words recognized: they're over a picture that covers it. */
+export const isScan = (lines, bounds) => lines.some(({ on }) => on && coversPage(on, bounds));
 
 /** Whether a drawing reaches from one side of the page to the other, as page backgrounds do. */
 export const edgeToEdge = ([x0, , x1], [px0, , px1]) => x0 <= px0 + 1 && x1 >= px1 - 1;

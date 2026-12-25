@@ -1,7 +1,7 @@
 // Text that no longer fits runs on into the next page, as in a word processor.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { PDFDocument, PDFName, PDFOperator, PDFString, StandardFonts, TextRenderingMode, rgb, setTextRenderingMode } from "pdf-lib";
+import { PDFDocument, PDFName, PDFOperator, PDFString, StandardFonts, rgb } from "pdf-lib";
 import * as mupdf from "mupdf";
 import { findParagraph, replaceParagraph } from "../src/textedit-pdf.js";
 import { openPdf, readDrawings, readPage } from "../src/textedit-lines.js";
@@ -255,11 +255,10 @@ const BACKGROUNDS = {
   },
 };
 /** A slide with a background, and white words at its bottom. */
-async function slide(draw, isHidden = false) {
+async function slide(draw) {
   const doc = await PDFDocument.create();
   const p = doc.addPage([600, 300]);
   await draw(p, doc);
-  if (isHidden) p.pushOperators(setTextRenderingMode(TextRenderingMode.Invisible));
   p.drawText("White words on a dark slide.", { x: 50, y: 60, size: 14, color: rgb(1, 1, 1), font: await doc.embedFont(StandardFonts.Helvetica) });
   return doc.save();
 }
@@ -276,15 +275,6 @@ for (const [name, draw] of Object.entries(BACKGROUNDS)) {
     assert.deepEqual(read(out).map(texts).flat(), ["White words on a dark slide.", ..."More.".repeat(6).split(".").slice(0, 6).map((t) => `${t}.`)]);
   });
 }
-
-test("a new page after a scan doesn't show the scan again: that has its text in it", async () => {
-  const bytes = await slide(BACKGROUNDS.picture, true);
-  const para = findParagraph(bytes, 0, [60, 63]);
-  const { bytes: out, newPage } = await replaceParagraph(bytes, para, para.text + "\nMore.".repeat(6));
-  assert.equal(newPage, 1);
-  const pdf = openPdf(out);
-  assert.deepEqual([0, 1].map((i) => readPage(pdf.loadPage(i)).images.length), [1, 0]);
-});
 
 test("what goes over under a title in a dark bar starts at the title's height, on a page as white as it was", async () => {
   const doc = await PDFDocument.create();
@@ -316,6 +306,21 @@ test("what goes over from under a photo at a page's top edge starts a margin's w
   const [first] = read(out)[1];
   assert.ok(first.y > 72 && first.y < 90, `its baseline is at ${first.y}`);
 });
+
+for (const what of ["an empty page", "a page that's a picture"]) {
+  test(`text low on ${what} goes on near the top of a new one, not as low there, with a page for every few lines`, async () => {
+    const bytes = await book([0], { header: false, footer: false, draw: async (p, n, { doc, text }) => {
+      if (what !== "an empty page") p.drawImage(await doc.embedPng(DOT), { x: 0, y: 0, width: WIDTH, height: HEIGHT });
+      text("My answer", 360);
+    } });
+    const para = findParagraph(bytes, 0, [60, HEIGHT - 360 + 3]);
+    const { bytes: out } = await replaceParagraph(bytes, para, para.text + "\nMore of it.".repeat(8));
+    const pages = read(out);
+    assert.equal(pages.length, 2);
+    assert.equal(pages.flatMap(texts).length, 9);
+    assert.ok(pages[1][0].y > 72 && pages[1][0].y < 90, `its baseline is at ${pages[1][0].y}`);
+  });
+}
 
 test("text runs on into a page with the same background, not from a dark one into a light one", async () => {
   const isDark = (n, dark) => (p) => { if (dark[n]) p.drawRectangle({ x: 0, y: 0, width: WIDTH, height: HEIGHT, color: rgb(0.1, 0.1, 0.3) }); };

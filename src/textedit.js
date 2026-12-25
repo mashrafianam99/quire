@@ -34,14 +34,14 @@ function select(box, from, to = from) {
  * @param {ReturnType<import("./viewer.js").createViewer>} viewer
  * @param {HTMLElement} container the scrolling viewer element
  * @param {{find: (pageIndex: number, point: number[], opts: {canAdd: "anywhere"|"cell"|null}) => Promise<object|null>,
- *          findAll: (pageIndex: number) => Promise<object[]>, suggest: (paras: object[]) => Promise<object[]>,
+ *          findAll: (pageIndex: number, from?: number[]) => Promise<object[]>, suggest: (paras: object[]) => Promise<object[]>,
  *          name: (paras: object[], names: object[], options: {isTyped: boolean}) => Promise<object[]|null>,
  *          commit: (paras: object[], edit: {edits: (object[]|null)[], move: number[], close: boolean, row: "add"|"delete"|null}, opts: {force: boolean}) =>
  *            Promise<{overflowLines?: number, retype?: boolean, place?: {pageIndex: number, point: number[]}}|undefined>,
  *          onChange: () => void, onNote: (text: string) => void}} hooks find: the paragraph at a point (with the document's `bytes`), or an
- *   empty new one where there's none and `canAdd` ("cell": only in an empty cell of a table); findAll: every paragraph of a page; suggest: which letters those
- *   without text are (suggestLetters); name: write these names, and return the paragraphs as they're read then; commit: `edits`, `row` and
- *   `place` as in textedit-several.js
+ *   empty new one where there's none and `canAdd` ("cell": only in an empty cell of a table); findAll: every paragraph of a page, for a drag `from` a
+ *   point (see paragraphsOn); suggest: which letters those without text are (suggestLetters); name: write these names, and return the paragraphs as
+ *   they're read then; commit: `edits`, `row` and `place` as in textedit-several.js
  */
 export function createTextEditor(viewer, container, { find, findAll, suggest, name, commit, onChange, onNote }) {
   showBangla();
@@ -180,6 +180,9 @@ export function createTextEditor(viewer, container, { find, findAll, suggest, na
     });
   }
 
+  /** What's behind the box: the page's colour, which hides the text it stands for. Words in a picture stay as they are, so they show through. */
+  const behind = ({ isPicture, isOverWords, rect }, pageNumber) => (isPicture || isOverWords ? "transparent" : viewer.backgroundOf(pageNumber, rect));
+
   /**
    * Open `found` in a box. `edits` are what was typed before, if it's opened again; `from` and `to` ([which paragraph, how
    * many letters into it]) say what to select.
@@ -198,7 +201,7 @@ export function createTextEditor(viewer, container, { find, findAll, suggest, na
     box.setAttribute("aria-label", `${para.isNew ? "Type new text" : several ? `Edit these ${paras.length} paragraphs` : isList ? "Edit this list item" : "Edit this paragraph"}. `
       + `${several || isList ? `Enter starts the next ${isList ? "item" : "paragraph"}, Control+Enter applies` : "Enter applies"}, Shift+Enter adds a line break, `
       + "Control+B, Control+I and Control+U toggle bold, italic and underline, Escape cancels.");
-    box.style.background = viewer.backgroundOf(pageNumber, para.rect);
+    box.style.background = behind(para, pageNumber);
     box.style.setProperty("--size", String(para.size));
     box.style.setProperty("--own-font", "0");
     fill(box, paras);
@@ -385,11 +388,11 @@ export function createTextEditor(viewer, container, { find, findAll, suggest, na
   // ---------- picking ----------
 
   let picks = 0;
-  async function pick(pageNumber, point) {
+  const isFree = () => !editing || (editing.paras[0].isNew && isBlank(editing));
+  async function pick(pageNumber, point, wasFree = isFree()) {
     const mine = ++picks;
     // a click that ends an edit only does that, unless it's on other text or in an empty cell
-    const isFree = !editing || (editing.paras[0].isNew && isBlank(editing));
-    const canAdd = painter ? null : isFree ? "anywhere" : "cell";
+    const canAdd = painter ? null : wasFree ? "anywhere" : "cell";
     await finish(true); // clicking another paragraph applies the open edit first
     if (editing) return; // that edit didn't fit and was reopened; settle it first
     const para = await find(pageNumber - 1, point, { canAdd });
@@ -403,6 +406,7 @@ export function createTextEditor(viewer, container, { find, findAll, suggest, na
   function press(e, pageNumber) {
     const pageDiv = () => viewer.pageView(pageNumber)?.div;
     const start = viewer.pdfPoint(pageDiv(), e);
+    const wasFree = isFree();
     let all = null; // the page's paragraphs (a promise), once it's a drag
     let latest = null;
     const choose = (paras) => {
@@ -413,17 +417,18 @@ export function createTextEditor(viewer, container, { find, findAll, suggest, na
     const drag = (ev) => {
       if (!all && Math.hypot(ev.clientX - e.clientX, ev.clientY - e.clientY) < DRAG_FROM) return;
       latest = ev;
-      all ??= finish(true).then(() => (editing ? [] : findAll(pageNumber - 1)));
+      all ??= finish(true).then(() => (editing ? [] : findAll(pageNumber - 1, start)));
       all.then((paras) => { if (latest === ev) choose(paras); }).catch(() => {}); // (reported where it's awaited, below)
     };
     const stop = async (ev) => {
       for (const [type, listener] of [["pointermove", drag], ["pointerup", stop], ["pointercancel", stop]]) window.removeEventListener(type, listener);
       if (!all) { if (ev.type === "pointerup") await pick(pageNumber, start); return; }
       const paras = await all;
-      const selection = ev.type === "pointerup" && active && !editing ? choose(paras) : null;
+      const isDone = ev.type === "pointerup" && active && !editing;
+      const selection = isDone ? choose(paras) : null;
       latest = null;
       chosen.clear();
-      if (!selection) return;
+      if (!selection) { if (isDone) await pick(pageNumber, start, wasFree); return; } // nothing there to choose: like a click where it started
       if (painter) await paintOn(selection.paras, pageNumber);
       else open(selection.paras, pageNumber, { from: selection.from, to: selection.to });
     };
@@ -466,7 +471,7 @@ export function createTextEditor(viewer, container, { find, findAll, suggest, na
   viewer.eventBus.on("pagerendered", ({ pageNumber }) => {
     if (editing?.pageNumber !== pageNumber) return;
     place();
-    editing.box.style.background = viewer.backgroundOf(pageNumber, editing.paras[0].rect); // (it may have opened before the page was drawn)
+    editing.box.style.background = behind(editing.paras[0], pageNumber); // (it may have opened before the page was drawn)
     editing.box.focus();
   });
 

@@ -408,11 +408,11 @@ function fontsOn(page) {
 /** Everything read from a page that finding its paragraphs needs. `known`: see withCells. */
 export function readAll(page, known) {
   const fonts = fontsOn(page);
-  const { lines: plain, images } = readPage(page, (letters) => tellApart(page, fonts, letters));
+  const { lines: plain, hidden, images } = readPage(page, (letters) => tellApart(page, fonts, letters));
   const { drawings, rules } = readDrawings(page);
   const lines = withCells(page, markLetters(plain, rules), known);
   const fields = page.getWidgets().map((w) => w.getBounds()); // they move and take room like pictures do
-  return { lines, images: [...images, ...fields], pictures: images.length, bounds: page.getBounds(), drawings, toUser: Matrix.invert(page.getTransform()),
+  return { lines, hidden, images: [...images, ...fields], pictures: images.length, bounds: page.getBounds(), drawings, toUser: Matrix.invert(page.getTransform()),
     fonts: [...new Set(fonts.map((f) => f.name))] };
 }
 
@@ -478,12 +478,17 @@ export function readAgain(bytes, para, moves = [], known = null) {
   }
 }
 
-/** Every paragraph of page `pageIndex` that runs straight across, top to bottom, as findParagraph gives them. */
-export function paragraphsOn(bytes, pageIndex) {
+/**
+ * Every paragraph of page `pageIndex` that runs straight across, top to bottom, as findParagraph gives them. None for a drag `from` a place ([x, y]
+ * in PDF user space) with only hidden words (see readPage): it would choose the nearest ones that show, wherever they are.
+ */
+export function paragraphsOn(bytes, pageIndex, from = null) {
   const pdf = openPdf(bytes);
   try {
     if (pageIndex >= pdf.countPages()) return [];
     const read = readForEditing(pdf, pageIndex);
+    const isOn = (l) => inside(l.bbox, apply(read.page.getTransform(), from));
+    if (from && read.hidden.some(isOn) && !read.lines.some(isOn)) return [];
     const seen = new Set();
     const out = [];
     for (const line of read.lines) {
@@ -571,7 +576,8 @@ const boxesInCells = (lines, images) => [...images, ...lines.filter((l) => !l.ho
 
 /** The paragraph the line `clicked` belongs to, with everything replaceParagraph needs; `p` is the click (page space). */
 function describeParagraph(read, pageIndex, clicked, p, para = collectParagraph(read.lines, clicked, read.bounds, read.drawings)) {
-  const { lines, images, bounds, drawings, toUser, fonts, page } = read;
+  const { lines, hidden, images, bounds, drawings, toUser, fonts, page } = read;
+  const all = [...lines, ...hidden]; // (it may get as wide as the words of a scan, not run into them)
   const { text, starts, original, runs, styles } = joinLines(para);
   const [dx, dy] = clicked.dir;
   const along = ([x, y]) => x * dx + y * dy;
@@ -586,7 +592,7 @@ function describeParagraph(read, pageIndex, clicked, p, para = collectParagraph(
   const leading = para.length > 1
     ? (para.at(-1).baseline - first.baseline) / (para.length - 1) : nearbyLeading(lines, first);
   const { align, column } = alignmentOf(lines, drawings, para, bounds);
-  const right = column?.[1] ?? (first.cell ? writingRightInCell(para) : first.horizontal ? writingRight(lines, images, drawings, para, columnRight(lines, para, bounds), leading, bounds) : Infinity);
+  const right = column?.[1] ?? (first.cell ? writingRightInCell(para) : first.horizontal ? writingRight(all, images, drawings, para, columnRight(all, para, bounds), leading, bounds) : Infinity);
   const itemLeft = textAfterMarker(first);
   const bodyLeft = para[1]?.left ?? itemLeft ?? first.left; // (a one-line item hangs like others do)
   const editLeft = Math.min(first.left, bodyLeft, column?.[0] ?? Infinity);
@@ -642,7 +648,7 @@ const MIDDLE = (ASCENT - DEPTH) / 2;
 /**
  * An empty paragraph to type new text into, starting at `point` (PDF user space) and looking like the text
  * nearest to it; in an empty cell of a table it starts where text there would. Same shape as findParagraph's result. `isPicture`: the page
- * shows pictures but no text (a scan).
+ * shows pictures but no text (a scan). `isOverWords`: there are words at that point, but they're hidden: what shows is part of a picture (see readPage).
  */
 export function newParagraph(bytes, pageIndex, point) {
   const pdf = openPdf(bytes);
@@ -656,23 +662,26 @@ export function newParagraph(bytes, pageIndex, point) {
 
 /** The same for a page that's `read`, at `clicked` (page space). */
 function describeNew(pdf, read, pageIndex, clicked) {
-  const { lines, images, pictures, bounds, drawings, toUser, fonts } = read;
+  const { lines, hidden, images, pictures, bounds, drawings, toUser, fonts } = read;
+  const all = [...lines, ...hidden];
   const inCell = emptyLineAt(lines, clicked, boxesInCells(lines, images), drawings, (l) => nearbyLeading(lines, l));
   const [x, y] = inCell ? [inCell.column[0], clicked[1]] : clicked;
-  const shown = lines.filter((l) => l.horizontal && l.text.trim());
+  const words = all.filter((l) => l.horizontal && l.text.trim());
   const away = ({ bbox: [x0, y0, x1, y1] }) => Math.hypot(Math.max(x0 - x, 0, x - x1), Math.max(y0 - y, 0, y - y1));
-  const model = inCell?.line ?? (shown.length ? shown.reduce((a, b) => (away(b) < away(a) ? b : a)) : null);
+  const model = inCell?.line ?? (words.length ? words.reduce((a, b) => (away(b) < away(a) ? b : a)) : null);
   const isIcon = model?.font.name.startsWith("Type3 (");
-  const { size, color, font } = model && !isIcon ? model : { ...NEW_TEXT, ...(model && { size: model.size, color: model.color }) };
-  const leading = model ? nearbyLeading(lines, model) : size * DEFAULT_LEADING;
+  // (hidden words tell how large what shows there is; their letters may have no shape, or a colour that wouldn't show)
+  const look = !model ? {} : hidden.includes(model) ? { size: model.size } : isIcon ? { size: model.size, color: model.color } : model;
+  const { size, color, font } = { ...NEW_TEXT, ...look };
+  const leading = model ? nearbyLeading(all, model) : size * DEFAULT_LEADING;
   const baseline = inCell?.line.baseline ?? y + size * MIDDLE; // the click is the middle of the line
   const [top, bottom] = [baseline - size * ASCENT, baseline + size * DEPTH];
-  const beside = shown.filter((l) => l.left > x && l.bbox[1] < bottom && l.bbox[3] > top).map((l) => l.left - size / 2);
+  const beside = words.filter((l) => l.left > x && l.bbox[1] < bottom && l.bbox[3] > top).map((l) => l.left - size / 2);
   const right = inCell?.column[1] ?? Math.min(bounds[2], Math.max(x + size * NEW_TEXT_MIN_WIDTH, Math.min(bounds[2] - NEW_TEXT_MARGIN, ...beside)));
-  const nextTop = Math.min(bounds[3], ...shown.filter((l) => l.bbox[1] > y && l.bbox[0] < right && l.bbox[2] > x).map((l) => l.bbox[1]));
+  const nextTop = Math.min(bounds[3], ...words.filter((l) => l.bbox[1] > y && l.bbox[0] < right && l.bbox[2] > x).map((l) => l.bbox[1]));
   const [ux, uy] = [toUser[0], toUser[1]];
   return {
-    pageIndex, text: "", caret: 0, fonts, isNew: true, isPicture: !shown.length && pictures > 0,
+    pageIndex, text: "", caret: 0, fonts, isNew: true, isPicture: !words.length && pictures > 0, isOverWords: hidden.some((l) => inside(l.bbox, clicked)),
     lineCount: 1,
     rect: Rect.transform([x, top, right, bottom], toUser),
     point: apply(toUser, clicked), starts: [], removeRects: [], removeMarks: [], links: [],
@@ -692,8 +701,8 @@ function describeNew(pdf, read, pageIndex, clicked) {
 }
 
 /**
- * Every paragraph of the document that can be edited, page by page, top to bottom:
- * [{pageIndex, text, runs, point}]. `point` (PDF user space) finds it again with findParagraph.
+ * Every paragraph of the document, page by page, top to bottom: [{pageIndex, text, runs, point, isHidden}]. `point` (PDF user space)
+ * finds it again with findParagraph, but not when it `isHidden`: those are the words on each page that can't be edited (see readPage), and come last.
  * A long document takes seconds, so it pauses now and then to keep the app responsive.
  */
 export async function allParagraphs(bytes) {
@@ -708,18 +717,20 @@ export async function allParagraphs(bytes) {
       }
       const page = pdf.loadPage(pageIndex);
       // only what the page itself draws: words in notes and form fields aren't page text
-      const lines = withCells(page, readPage(page, (letters) => tellApart(page, fontsOn(page), letters), once(page.toDisplayList(false), (list) => list.toStructuredText("preserve-whitespace"))).lines);
+      const read = readPage(page, (letters) => tellApart(page, fontsOn(page), letters), once(page.toDisplayList(false), (list) => list.toStructuredText("preserve-whitespace")));
+      const lines = withCells(page, read.lines);
       const [bounds, { drawings }, toUser] = [page.getBounds(), readDrawings(page), Matrix.invert(page.getTransform())];
       const seen = new Set();
-      for (const line of lines) {
+      for (const line of [...lines, ...read.hidden]) {
         if (seen.has(line) || line.wmode !== 0 || !line.text.trim()) continue;
-        const para = collectParagraph(lines, line, bounds, drawings);
+        const isHidden = read.hidden.includes(line);
+        const para = collectParagraph(isHidden ? read.hidden : lines, line, bounds, drawings);
         // grouping from another line can reach lines already listed; those words must not be found twice
         const own = para.some((l) => seen.has(l)) ? [line] : para;
         for (const l of own) seen.add(l);
         const { quad: q } = line.chars.find((ch) => ch.c.trim());
         const { text, runs } = joinLines(own);
-        out.push({ pageIndex, text, runs, point: apply(toUser, [(q[0] + q[2] + q[4] + q[6]) / 4, (q[1] + q[3] + q[5] + q[7]) / 4]) });
+        out.push({ pageIndex, isHidden, text, runs, point: apply(toUser, [(q[0] + q[2] + q[4] + q[6]) / 4, (q[1] + q[3] + q[5] + q[7]) / 4]) });
       }
     }
     return out;

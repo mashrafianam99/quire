@@ -14,7 +14,7 @@ const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "es"}`;
 
 /**
  * @param {HTMLElement} workspace where the panel goes (gets the class `replacing`)
- * @param {{find: (query: string, options: object) => Promise<object[]|null>,
+ * @param {{find: (query: string, options: object) => Promise<{matches: object[], hidden: number}|null>,
  *   replace: (edit: {query: string, options: object, ids: Set<string>, seen: string, replacement: string},
  *     onProgress: (done: number, total: number) => void) => Promise<void>,
  *   goTo: (pageIndex: number) => void, onChange: () => void, onResize: () => void}} hooks
@@ -36,6 +36,7 @@ export function createReplacer(workspace, hooks) {
   const [query, replacement, all, count, list, button] = ["[data-query]", "[data-replacement]", "[data-all]", "[data-count]", ".replace-list", "[data-replace]"].map($);
 
   let matches = [];
+  let hidden = 0; // how many more there are in pictures, where they can't be replaced
   let skipped = new Set(); // ids of the matches not to replace
   let busy = false;
   let timer = null;
@@ -47,7 +48,9 @@ export function createReplacer(workspace, hooks) {
     all.parentElement.hidden = !matches.length;
     all.checked = n > 0;
     all.indeterminate = n > 0 && skipped.size > 0;
-    if (!busy) count.textContent = !query.value.trim() ? "" : matches.length ? `${plural(matches.length, "match")}${skipped.size ? `, ${n} chosen` : ""}` : "No matches";
+    const inPictures = hidden ? `${matches.length ? `${hidden} more` : plural(hidden, "match")} in scanned pages or pictures can't be replaced.` : "";
+    const shown = matches.length ? `${plural(matches.length, "match")}${skipped.size ? `, ${n} chosen` : ""}${inPictures && ". "}` : "";
+    if (!busy) count.textContent = !query.value.trim() ? "" : shown + inPictures || "No matches";
     button.textContent = n ? `Replace ${n}` : "Replace";
     button.disabled = busy || !n;
   }
@@ -75,10 +78,10 @@ export function createReplacer(workspace, hooks) {
     clearTimeout(timer);
     const mine = ++searches;
     const slow = setTimeout(() => { if (mine === searches) count.textContent = "Searching…"; }, SHOW_SEARCHING_MS);
-    const found = query.value.trim() ? await hooks.find(query.value, options()) : [];
+    const found = query.value.trim() ? await hooks.find(query.value, options()) : null;
     clearTimeout(slow);
     if (mine !== searches || panel.hidden) return; // a newer search is on its way
-    matches = found ?? [];
+    ({ matches, hidden } = found ?? { matches: [], hidden: 0 });
     skipped = new Set();
     showList();
   }

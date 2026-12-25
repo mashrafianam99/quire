@@ -639,19 +639,20 @@ const textEditor = createTextEditor(viewer, $("#viewer"), {
       const added = !text && canAdd && !hadPicture ? newParagraph(bytes, pageIndex, point) : null;
       const para = text ?? (canAdd === "cell" && !added?.layout.cell ? null : added);
       if (!para) return;
-      if (para.isPicture) toast("This page is a picture. To change the words in it, use Tools → Recognize text first; what you type here is added on top.");
+      if (para.isOverWords) toast("These words are part of a picture, so they can't be changed here: what you type is added on top. To change them, use Tools → To Word.");
+      else if (para.isPicture) toast("This page is a picture, so the words in it can't be changed here: what you type is added on top. To change them, use Tools → Recognize text, then Tools → To Word.");
       found = { ...para, tab, bytes }; // replace exactly what was read
     });
     return found;
   },
-  async findAll(pageIndex) {
+  async findAll(pageIndex, from) {
     let found = [];
     await serial(async () => {
       if (!active) return;
       const tab = active;
       const bytes = await viewer.currentBytes(tab.bytes);
       const { paragraphsOn } = await loadTextEdit();
-      found = paragraphsOn(bytes, pageIndex).map((para) => ({ ...para, tab, bytes }));
+      found = paragraphsOn(bytes, pageIndex, from).map((para) => ({ ...para, tab, bytes }));
     });
     return found;
   },
@@ -739,8 +740,10 @@ const replacer = createReplacer($(".workspace"), {
   async find(query, options) {
     let found = null;
     await serial(async () => {
-      // (unsaved notes aren't in these bytes, but they don't change the page's words either)
-      if (active) found = await (await loadReplace()).findAll(active.bytes, query, options);
+      if (!active) return;
+      const { bytes } = active; // (unsaved notes aren't in these, but they don't change the page's words either)
+      const { countHidden, findAll } = await loadReplace();
+      found = { matches: await findAll(bytes, query, options), hidden: await countHidden(bytes, query, options) };
     });
     return found;
   },

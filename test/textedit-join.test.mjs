@@ -183,7 +183,7 @@ test("a row that goes over by itself still has its text in the middle of its cel
   const table = { rows: ROWS, top: topFor(ROWS, 768), valign: 0.5 };
   const { bytes } = await grow(await pagesOf(table), "Use 6 for it");
   const rows = change(ROWS, 6, 1, ["Use 6 for it that is used for", "much more"]);
-  await assertShows(bytes, 1, { ...table, rows: rows.slice(-1) });
+  await assertShows(bytes, 1, { ...table, rows: rows.slice(-1), top: 72 }); // (the page it left had nothing in its upper half)
 });
 
 for (const next of ["and joins the rest there", "and comes above other text", "to a page of its own"]) {

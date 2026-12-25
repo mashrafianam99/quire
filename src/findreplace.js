@@ -48,9 +48,14 @@ function paragraphsOf(bytes) {
 
 const CONTEXT = 32; // letters shown on each side of a match
 
-/** Every match in the document: a promise of [{id, pageIndex, para, start, end, before, match, after}]. */
+/** How many matches are in words that can't be replaced, as they show as part of a picture: a scan, a heading in a gradient. */
+export async function countHidden(bytes, query, options) {
+  return (await paragraphsOf(bytes)).filter((p) => p.isHidden).flatMap(({ text }) => matchesIn(text, query, options)).length;
+}
+
+/** Every match in the document that can be replaced: a promise of [{id, pageIndex, para, start, end, before, match, after}]. */
 export async function findAll(bytes, query, options) {
-  return (await paragraphsOf(bytes)).flatMap(({ pageIndex, text }, para) => matchesIn(text, query, options).map(([start, end]) => ({
+  return (await paragraphsOf(bytes)).flatMap(({ pageIndex, text, isHidden }, para) => (isHidden ? [] : matchesIn(text, query, options)).map(([start, end]) => ({
     id: `${para}:${start}`, pageIndex, para, start, end,
     before: (start > CONTEXT ? "…" : "") + text.slice(Math.max(0, start - CONTEXT), start),
     match: text.slice(start, end),

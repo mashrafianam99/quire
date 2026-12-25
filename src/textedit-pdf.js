@@ -504,7 +504,7 @@ export async function replaceParagraph(bytes, para, content, { allowOverflow = t
     if (again?.bytes) return { ...again, ...pagesOf([broken, again]), moves: [...broken.moves, ...again.moves] };
   }
   const overflowLines = overflows ? Math.max(1, Math.ceil((needed - spaceBelow) / leading)) : 0; // (a row may be stuck with room left)
-  const wantedOwn = [...fonts].filter(([s]) => !s.chosen).map(([, f]) => f); // not a standard font the user picked
+  const wantedOwn = [...fonts].filter(([s]) => !s.chosen && s.before.rawName).map(([, f]) => f); // not a standard font the user picked, or that new text started in
   const summary = {
     changedBangla: isRewritten(0, text.length) && BANGLA_LETTER.test(para.text),
     lines: lines.length,

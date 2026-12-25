@@ -5,7 +5,7 @@
 import * as mupdf from "mupdf";
 import { bytesOf, freeing, inBuffer, listen } from "./mupdf-memory.js";
 import { decodeName, latin1, operators, toBytes } from "./pdf-pictures.js";
-import { apply, boxAround, coversPage, openPdf, readPage, saved } from "./textedit-lines.js";
+import { apply, boxAround, coversPage, isScan, openPdf, readPage, saved } from "./textedit-lines.js";
 import { isAtEdge, isInCell, isPlacedIn, piecesOf } from "./textedit-table.js";
 
 const { Matrix, Rect } = mupdf;
@@ -89,7 +89,7 @@ function inCells(lines, cells) {
 }
 
 /**
- * How the `areas` move what's on a page with these `lines` of text. Pictures and lines of text go whole.
+ * How the `areas` move what's on a page with these `lines` of text. Pictures and lines of text go whole; words that are hidden over a picture go with it.
  * @param {Area[]} areas
  */
 function movesOf(areas, pageLines, [pageLeft, , pageRight, pageBottom], cells) {
@@ -110,11 +110,14 @@ function movesOf(areas, pageLines, [pageLeft, , pageRight, pageBottom], cells) {
   const reaches = (box, { rect }) => box[0] < rect[2] - BAR && box[2] > rect[0] + BAR; // (the edge of the next card doesn't count)
   /** Whether one of the page's sides cuts it off. */
   const isCutOff = ([x0, , x1]) => (x0 < pageLeft - BAR) !== (x1 > pageRight + BAR);
+  /** For a picture: one that starts above the cut is beside the text or behind it, and stays. */
+  const picture = (box) => sum(areasFor(areas, cellHolding(box, cells)).filter((area) => across(box, area) && down(box, area)
+    && box[1] > area.rect[1] - NEAR && !goesPast(box, area)).map((a) => a.by));
 
   const spots = new Map(); // height -> the spots there, and how far each goes
   for (const line of lines) {
     // (a word running up the page, or across it like a watermark, isn't split: it stays if any of it is above the cut)
-    const by = sum(areasFor(areas, line.cell).filter((area) => (line.horizontal ? across(line.bbox, area) && down(line.bbox, area) : contains(area.rect, line.bbox))).map((a) => a.by));
+    const by = line.on ? picture(line.on) : sum(areasFor(areas, line.cell).filter((area) => (line.horizontal ? across(line.bbox, area) && down(line.bbox, area) : contains(area.rect, line.bbox))).map((a) => a.by));
     for (const spot of spotsOf(line)) {
       const at = Math.round(spot.y);
       spots.set(at, [...(spots.get(at) ?? []), { ...spot, by }]);
@@ -130,9 +133,7 @@ function movesOf(areas, pageLines, [pageLeft, , pageRight, pageBottom], cells) {
       const each = own.map((area) => (contains(area.rect, box) && !goesPast(box, area) ? area.by : isEmpty(overlap(roomOf(area), box)) ? 0 : undefined));
       return each.includes(undefined) ? undefined : sum(each);
     },
-    /** For a picture: one that starts above the cut is beside the text or behind it, and stays. */
-    picture: (box) => sum(areasFor(areas, cellHolding(box, cells)).filter((area) => across(box, area) && down(box, area)
-      && box[1] > area.rect[1] - NEAR && !goesPast(box, area)).map((a) => a.by)),
+    picture,
     /** For text drawn from (x, y) on: that of the line it's in. */
     text([x, y]) {
       const near = [-1, 0, 1].flatMap((d) => spots.get(Math.round(y) + d) ?? []).filter((s) => Math.abs(s.y - y) < SLACK);
@@ -652,12 +653,12 @@ export const cutRow = (bytes, pageIndex, { areas, row }) => changePage(bytes, pa
 
 /**
  * The document with page `pageIndex` with only its background: a colour, a gradient or a picture that covers it. Null when it has none, or when that's
- * a scan, with the text in it (text for searching is hidden behind it).
+ * a scan, with the text in it.
  */
 export function backgroundOf(bytes, pageIndex) {
-  if (hidesText(bytes, pageIndex)) return null;
   let isAny = false;
   const only = changePage(bytes, pageIndex, (lines, bounds) => {
+    if (isScan(lines, bounds)) giveUp("its background is a scan");
     const stays = (box) => { const covers = coversPage(box, bounds); isAny ||= covers; return covers ? 0 : null; };
     return {
       touches: () => true,
@@ -670,22 +671,12 @@ export function backgroundOf(bytes, pageIndex) {
   return isAny ? only : null;
 }
 
-function hidesText(bytes, pageIndex) {
-  const pdf = openPdf(bytes);
-  let isHidden = false;
-  try {
-    listen({ ignoreText() { isHidden = true; } }, (device) => pdf.loadPage(pageIndex).runPageContents(device, Matrix.identity));
-    return isHidden;
-  } finally {
-    pdf.destroy();
-  }
-}
-
 function changePage(bytes, pageIndex, movesFor, isCut) {
   const pdf = openPdf(bytes);
   try {
     const page = pdf.loadPage(pageIndex);
-    const moves = movesFor(readPage(page).lines, page.getBounds());
+    const { lines, hidden } = readPage(page);
+    const moves = movesFor([...lines, ...hidden], page.getBounds());
     const meant = shownOn(page, moves);
     const object = page.getObject();
     const contents = object.get("Contents");

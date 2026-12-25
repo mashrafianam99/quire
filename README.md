@@ -54,7 +54,7 @@ Word files opened from Files, Gmail or WhatsApp ("Open with Quire", "Share → Q
 - Print (Ctrl+P) — pages are rendered to images, so it works the same on every platform
 - Pages sidebar: rotate, delete, extract to a new tab, drag to reorder
 - Combine files: append other PDFs to the current one
-- Recognize text (OCR): makes scanned pages searchable, fully offline (Tesseract)
+- Recognize text (OCR): makes scanned pages searchable, fully offline (Tesseract). The scan stays the picture it is: Edit text and Find & replace leave its words alone (you can type on top of it), and To Word turns them into text you can edit
 - Word → PDF: open (or combine) a .docx and it is converted on the device, with real selectable text: styles, lists, pictures, tables (borders, shading, merged cells), page breaks, and the header/footer with page numbers
 - Pictures → PDF: open (or combine) JPEG, PNG, WebP, GIF, BMP, HEIC (iPhone) or SVG files and each becomes a page its own shape; pictures picked together make one PDF. JPEG/PNG are embedded untouched, phone photos stored sideways are turned upright, HEIC is decoded on the device (libheif) and SVG is drawn sharp at 300 dpi
 - PDF → Word (To Word): an editable .docx with paragraphs, headings, bold/italic/colours, bullets, real Word tables (grid and row-striped, merged cells, borders, shading), pictures, diagrams as pictures, cover artwork behind the text, page size/margins, and the running header/footer with live page numbers

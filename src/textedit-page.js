@@ -99,11 +99,14 @@ export const lowestOf = (boxes, { bbox: [, , , end], size }) => Math.max(end, ..
 
 const EDGE = 5; // pt; a bar or a picture that starts this close to the page's top is artwork at its edge
 
-/** Where the page's content starts: the top of its highest text or picture (page space). Under artwork at its edge that's a margin's width down at most. */
-export function contentTop(lines, boxes, [, py0]) {
+/**
+ * Where the page's content starts: the top of its highest text or picture (page space). It's a margin's width down at most under artwork at the
+ * page's edge, and also when nothing starts in the page's upper half: then that isn't its margin (a line typed low on an empty page).
+ */
+export function contentTop(lines, boxes, [, py0, , py1]) {
   const inside = boxes.filter((b) => top(b) > py0 + EDGE);
   const start = Math.min(...lines.map((l) => top(l.bbox)), ...inside.map(top), inside.length < boxes.length ? py0 + MAX_MARGIN : Infinity);
-  return Number.isFinite(start) ? start : py0;
+  return start > (py0 + py1) / 2 ? py0 + MAX_MARGIN : start;
 }
 
 // ---------- where it can be cut ----------

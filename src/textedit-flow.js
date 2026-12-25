@@ -4,7 +4,7 @@
 import { putAnnotsBack } from "./textedit-annots.js";
 import { cutOut, isDark, keptAbove, moveBlock, moveDown, pieceOf, placePiece, splitPage, withAnnotsAside } from "./textedit-cut.js";
 import { bytesOf } from "./mupdf-memory.js";
-import { coversPage, edgeToEdge, isVisible, loadDoc, openPdf, saveDoc } from "./textedit-lines.js";
+import { coversPage, edgeToEdge, isScan, isVisible, loadDoc, openPdf, saveDoc } from "./textedit-lines.js";
 import { bodyOf, lowestCut, neighbours } from "./textedit-page.js";
 import { nearbyLeading, readAll } from "./textedit-read.js";
 import { rowEdges } from "./textedit-table.js";
@@ -94,7 +94,7 @@ function meetingOf(bytes, index, rows) {
     const read = readAll(pdf.loadPage(index + 1));
     const next = { ...read, ...bodyOf(read, neighbours(pdf, index + 1)) };
     const shown = lines.filter(isVisible).sort(byBaseline);
-    if (!next.isWhole || !(shown.length || rows) || isDark(pdf.loadPage(index)) !== isDark(pdf.loadPage(index + 1))) return null;
+    if (!next.isWhole || isScan(next.hidden, bounds) || !(shown.length || rows) || isDark(pdf.loadPage(index)) !== isDark(pdf.loadPage(index + 1))) return null;
     // the page's background doesn't count, or slices of it that came along
     const boxes = [...shown.map((l) => l.bbox), ...images.filter((b) => !coversPage(b, bounds)), ...drawings.filter((b) => !edgeToEdge(b, bounds))];
     const [from, to] = [Math.min(...boxes.map(top)), Math.max(...boxes.map(bottom))];
